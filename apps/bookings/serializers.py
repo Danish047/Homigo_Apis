@@ -13,8 +13,9 @@ class ItemInputSerializer(serializers.Serializer):
 class PricePreviewSerializer(serializers.Serializer):
     service_id = serializers.IntegerField()
     partner_id = serializers.IntegerField(required=False, allow_null=True,
-                                          help_text="Empty = platform price for 'nearest available' (broadcast) booking")
-    items = ItemInputSerializer(many=True)
+                                          help_text="Required: prices come from the chosen partner's rate card")
+    items = ItemInputSerializer(many=True, required=False, default=list,
+                                help_text="Empty = book a visit only (partner's visit charge, work priced on site)")
     coupon_code = serializers.CharField(required=False, allow_blank=True, default="")
     bring_supplies = serializers.BooleanField(required=False, default=False)
 
@@ -22,10 +23,13 @@ class PricePreviewSerializer(serializers.Serializer):
 class BookingCreateSerializer(PricePreviewSerializer):
     partner_id = serializers.IntegerField(required=False)
     address_id = serializers.IntegerField()
+    notes = serializers.CharField(min_length=20, max_length=2000, error_messages={
+        "required": "Describe the work you need (at least 20 characters).",
+        "blank": "Describe the work you need (at least 20 characters).",
+        "min_length": "Describe the work in a little more detail (at least 20 characters)."})
     scheduled_start = serializers.DateTimeField()
     booking_type = serializers.ChoiceField(choices=[c for c, _ in BOOKING_TYPES], default="scheduled")
     payment_mode = serializers.ChoiceField(choices=["online", "cash"], default="cash")
-    notes = serializers.CharField(required=False, allow_blank=True, default="")
     answers = serializers.DictField(required=False, default=dict)
 
 
@@ -96,11 +100,49 @@ class BookingSerializer(serializers.ModelSerializer):
         return hasattr(obj, "review")
 
     def to_representation(self, obj):
+        from .services import NO_PRO_REASON, booking_visit_due
         data = super().to_representation(obj)
-        if self._role() != "customer":
+        role = self._role()
+        if role != "customer":
             data.pop("start_otp", None)
             data.pop("end_otp", None)
+        data["visit_charge_due"] = booking_visit_due(obj)
+        # Customer 2: a booking nobody could take is shown as "no professional available", not a plain cancellation
+        data["no_pro_available"] = obj.status == "cancelled" and obj.cancelled_by == "system" and \
+            (obj.cancel_reason or "").startswith(NO_PRO_REASON)
+        if data["no_pro_available"]:
+            data["status_label"] = "No professional available"
+        if role == "admin":
+            data["platform_earning"] = platform_earning(obj)
         return data
+
+
+def platform_earning(b):
+    """Admin 2: what the platform earns from a booking (commission + GST on it + convenience fee + its tax)."""
+    from decimal import Decimal
+
+    from apps.core.config_defaults import get_setting
+    fee = b.convenience_fee + b.tax
+    ledger = getattr(b, "commission", None)
+    if ledger:
+        return {"commission": ledger.commission_amount, "gst_on_commission": ledger.gst_on_commission,
+                "convenience_fee": fee, "total": ledger.commission_amount + ledger.gst_on_commission + fee, "final": True}
+    if b.status in ("cancelled", "no_show"):
+        kept = b.cancellation_fee - b.compensation_amount - b.fee_refunded
+        return {"commission": Decimal("0"), "gst_on_commission": Decimal("0"), "convenience_fee": Decimal("0"),
+                "cancellation_share": max(kept, Decimal("0")), "total": max(kept, Decimal("0")), "final": True}
+    from .services import booking_visit_due
+    value = b.subtotal + booking_visit_due(b) + b.addons_total - b.partner_discount_share
+    pct = Decimal(str(get_setting("default_commission_percent")))
+    try:
+        from apps.payments.services import commission_percent
+        pct = commission_percent(b)
+    except Exception:
+        pass
+    commission = (value * pct / 100).quantize(Decimal("0.01"))
+    gst = (commission * Decimal(str(get_setting("gst_percent"))) / 100).quantize(Decimal("0.01"))
+    return {"commission": commission, "gst_on_commission": gst, "convenience_fee": fee,
+            "total": commission + gst + fee, "final": False}
 
 
 class BookingListSerializer(BookingSerializer):
@@ -143,5 +185,6 @@ class JobRequestSerializer(serializers.ModelSerializer):
         return [{"name": i.name, "quantity": i.quantity, "total": i.total} for i in obj.booking.items.all()]
 
     def get_job_value(self, obj):
+        from .services import booking_visit_due
         b = obj.booking
-        return b.subtotal + b.visit_charge + b.supplies_charge - b.partner_discount_share
+        return b.subtotal + booking_visit_due(b) + b.supplies_charge - b.partner_discount_share

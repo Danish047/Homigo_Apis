@@ -28,8 +28,14 @@ class ServiceSerializer(serializers.ModelSerializer):
         read_only_fields = ["slug"]
 
     def get_starting_price(self, obj):
-        prices = [i.default_price for i in obj.items.all() if i.is_active]
-        return min(prices) if prices else None
+        """Lowest price any verified partner charges for this service (admin no longer sets prices)."""
+        from django.db.models import Min
+
+        from apps.partners.models import RateCardItem
+        return RateCardItem.objects.filter(
+            service_item__service=obj, service_item__is_active=True, is_active=True,
+            partner__verification_status="approved", partner__account_status="active",
+        ).aggregate(v=Min("price"))["v"]
 
     def validate_booking_types(self, value):
         bad = set(value) - BT_CODES

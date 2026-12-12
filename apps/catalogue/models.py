@@ -96,7 +96,8 @@ class ServiceItem(TimeStampedModel):
     description = models.TextField(blank=True)
     pricing_model = models.CharField(max_length=20, choices=PRICING_MODELS, default="fixed")
     unit_label = models.CharField(max_length=30, default="job", help_text="job / hour / shift / sq.ft / can / month")
-    default_price = models.DecimalField(max_digits=10, decimal_places=2)
+    # Partners set their own price on their rate card; admin no longer sets one (kept only for old data / suggestions)
+    default_price = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
     price_floor = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
     price_ceiling = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
     duration_minutes = models.PositiveIntegerField(default=60)
@@ -104,7 +105,7 @@ class ServiceItem(TimeStampedModel):
     is_active = models.BooleanField(default=True)
 
     class Meta:
-        ordering = ["service", "default_price"]
+        ordering = ["service", "name"]
 
     def __str__(self):
         return f"{self.service.name} - {self.name}"

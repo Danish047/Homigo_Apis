@@ -14,6 +14,8 @@ from apps.payments.models import CommissionLedger, PartnerWallet, Tip
 
 from .helpers import login
 
+NOTE = "Kitchen tap is leaking, please check and fix it."
+
 
 @override_settings(OTP_DEBUG=True, PAYMENT_GATEWAY="mock")
 class TipTests(TestCase):
@@ -28,7 +30,7 @@ class TipTests(TestCase):
         qf = AreaPartner.objects.get(display_name="QuickFix Home Services")
         item = svc.items.order_by("default_price").first()
         t = (timezone.localtime() + timedelta(days=1)).replace(hour=11, minute=0, second=0, microsecond=0)
-        b = cust.post("/api/v1/bookings/", {"service_id": svc.id, "partner_id": qf.id,
+        b = cust.post("/api/v1/bookings/", {"notes": NOTE, "service_id": svc.id, "partner_id": qf.id,
                                             "address_id": cust.get("/api/v1/addresses/").data[0]["id"],
                                             "items": [{"service_item": item.id}], "scheduled_start": t.isoformat()},
                       format="json").data
@@ -38,7 +40,7 @@ class TipTests(TestCase):
         for a in ("on-the-way", "arrived"):
             cw.post(f"/api/v1/bookings/{bk.id}/{a}/")
         cw.post(f"/api/v1/bookings/{bk.id}/start/", {"otp": bk.start_otp}, format="json")
-        cw.post(f"/api/v1/bookings/{bk.id}/complete/", {"otp": bk.end_otp}, format="json")
+        cw.post(f"/api/v1/bookings/{bk.id}/complete/", {"otp": bk.end_otp, "payment_collected": True}, format="json")
         return cust, cw, bk
 
     def test_tip_paid_goes_to_partner_wallet_without_commission(self):
@@ -70,9 +72,12 @@ class TipTests(TestCase):
     def test_cannot_tip_unfinished_booking(self):
         cust = login("9000000005")
         svc = Service.objects.get(name="Plumber")
+        qf = AreaPartner.objects.get(display_name="QuickFix Home Services")
         t = (timezone.localtime() + timedelta(days=1)).replace(hour=15, minute=0, second=0, microsecond=0)
-        b = cust.post("/api/v1/bookings/", {"service_id": svc.id, "address_id": cust.get("/api/v1/addresses/").data[0]["id"],
-                                            "items": [{"service_item": svc.items.first().id}], "scheduled_start": t.isoformat()},
+        b = cust.post("/api/v1/bookings/", {"notes": NOTE, "service_id": svc.id, "address_id": cust.get("/api/v1/addresses/").data[0]["id"],
+                                            "partner_id": qf.id,
+                                            "items": [{"service_item": qf.rate_card.filter(service_item__service=svc).first().service_item_id}],
+                                            "scheduled_start": t.isoformat()},
                       format="json").data
         r = cust.post(f"/api/v1/bookings/{b['id']}/tip/", {"amount": 50}, format="json")
         self.assertEqual(r.data["code"], "TIP_NOT_ALLOWED")

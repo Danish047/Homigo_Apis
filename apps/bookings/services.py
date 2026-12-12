@@ -10,7 +10,7 @@ from apps.core.config_defaults import get_setting
 from apps.core.exceptions import BusinessError
 from apps.core.utils import audit, bounding_box, haversine_km, random_otp
 from apps.notifications.services import notify
-from apps.partners.models import AreaPartner, Coworker
+from apps.partners.models import AreaPartner, Coworker, PartnerService
 
 from .models import (
     OPEN_STATUSES, Booking, BookingAssignment, BookingItem, BookingOffer, BookingStatus, BookingStatusHistory, CustomerDue,
@@ -18,6 +18,7 @@ from .models import (
 
 TWO = Decimal("0.01")
 S = BookingStatus
+NO_PRO_REASON = "No professional"  # system cancellations when nobody could take the job start with this
 
 
 def money(v):
@@ -75,8 +76,11 @@ def get_slots(partner, service, day, duration_minutes=60):
     slots, cur = [], start_dt
     while cur + timedelta(minutes=duration_minutes) <= end_dt:
         slot_end = cur + timedelta(minutes=duration_minutes)
-        free = slot_capacity(partner, service, cur, slot_end) if cur >= earliest else 0
-        slots.append({"start": cur.isoformat(), "end": slot_end.isoformat(), "available": free > 0, "capacity": free})
+        past = cur < earliest
+        free = 0 if past else slot_capacity(partner, service, cur, slot_end)
+        # Customer 1: say why a slot is closed (past = less than 1 hour from now, full = no professional free)
+        slots.append({"start": cur.isoformat(), "end": slot_end.isoformat(), "available": free > 0, "capacity": free,
+                      "reason": "past" if past else ("" if free > 0 else "full")})
         cur += timedelta(minutes=step)
     return slots
 
@@ -100,16 +104,26 @@ def get_area_slots(service, lat, lng, day, duration_minutes=60):
 
 
 # ---------------- Pricing ----------------
+def partner_visit_charge(partner, service):
+    ps = PartnerService.objects.filter(partner=partner, service=service, is_active=True).first()
+    return money(ps.visit_charge if ps else 0)
+
+
+def visit_due(visit_charge, work_total):
+    """Visit charge is the minimum bill: adjusted against the work, charged in full only when no work is done."""
+    return money(max(money(visit_charge) - money(work_total), Decimal("0")))
+
+
+def booking_visit_due(booking):
+    return visit_due(booking.visit_charge, booking.subtotal + booking.addons_total)
+
+
 def price_items(partner, service, items):
-    """items: [{'service_item': id, 'quantity': n}] -> priced lines.
-    With a partner: that partner's rate card. Without (broadcast): the platform price (ServiceItem.default_price)."""
-    if not items:
-        raise BusinessError("NO_ITEMS", "Select at least one item.")
-    lines = []
+    """items: [{'service_item': id, 'quantity': n}] -> priced lines from the chosen partner's own rate card."""
     if partner is None:
-        rates = {i.id: i.default_price for i in service.items.filter(is_active=True)}
-    else:
-        rates = {r.service_item_id: r.price for r in partner.rate_card.filter(is_active=True, service_item__service=service)}
+        raise BusinessError("PARTNER_REQUIRED", "Choose a provider to see prices.")
+    lines = []
+    rates = {r.service_item_id: r.price for r in partner.rate_card.filter(is_active=True, service_item__service=service)}
     for it in items:
         item = ServiceItem.objects.filter(pk=it["service_item"], service=service, is_active=True).first()
         if not item:
@@ -135,21 +149,25 @@ def build_quote(user, partner, service, items, coupon_code="", bring_supplies=Fa
 
     lines = price_items(partner, service, items)
     subtotal = sum((l["total"] for l in lines), Decimal("0"))
-    visit = money(service.visit_charge)
+    visit = partner_visit_charge(partner, service)
+    if not lines and visit <= 0:
+        raise BusinessError("NO_ITEMS", "Select at least one item.")
+    visit_applied = visit_due(visit, subtotal)
     bring, supplies = supplies_for(service, bring_supplies)
     discount = partner_share = Decimal("0")
     offer = None
     if coupon_code:
-        offer, discount, partner_share = compute_discount(coupon_code, user, service, partner, subtotal + visit)
+        offer, discount, partner_share = compute_discount(coupon_code, user, service, partner, subtotal + visit_applied)
     fee = money(get_setting("convenience_fee"))
     tax = money(fee * Decimal(str(get_setting("gst_percent"))) / 100)  # GST on platform fee; service GST per CA advice
     dues = open_dues_total(user)
-    total = money(subtotal + visit + supplies - discount + fee + tax + dues)
+    total = money(subtotal + visit_applied + supplies - discount + fee + tax + dues)
     return {
-        "lines": lines, "subtotal": money(subtotal), "visit_charge": visit, "discount": money(discount),
+        "lines": lines, "subtotal": money(subtotal), "visit_charge": visit, "visit_charge_due": visit_applied,
+        "discount": money(discount),
         "bring_supplies": bring, "supplies_charge": supplies, "supplies_list": service.supplies_list if bring else [],
         "partner_discount_share": money(partner_share), "convenience_fee": fee, "tax": tax, "previous_dues": dues, "total": total,
-        "duration_minutes": max(sum(l["duration"] for l in lines), 30), "offer": offer,
+        "duration_minutes": max(sum(l["duration"] for l in lines), 30 if lines else 60), "offer": offer,
     }
 
 
@@ -416,7 +434,7 @@ def check_otp(booking, entered, which):
 def recalc_total(booking):
     approved = booking.items.filter(is_addon=True, addon_status="approved")
     booking.addons_total = money(sum((i.total for i in approved), Decimal("0")))
-    booking.total = money(booking.subtotal + booking.visit_charge + booking.addons_total + booking.supplies_charge
+    booking.total = money(booking.subtotal + booking_visit_due(booking) + booking.addons_total + booking.supplies_charge
                           - booking.discount + booking.convenience_fee + booking.tax + booking.previous_dues)
     booking.save(update_fields=["addons_total", "total"])
 
@@ -446,7 +464,8 @@ def complete(booking, actor, otp=None, by_customer=False):
 
 # ---------------- Late cancel / no-show policy ----------------
 def job_value(booking):
-    return money(booking.subtotal + booking.visit_charge + booking.addons_total + booking.supplies_charge - booking.discount)
+    return money(booking.subtotal + booking_visit_due(booking) + booking.addons_total + booking.supplies_charge
+                 - booking.discount)
 
 
 def lost_time_fee(booking, percent_key):
@@ -607,8 +626,13 @@ def cancel(booking, actor, by, reason, waive_fee=False, fee=None):
     booking.save(update_fields=["cancelled_by", "cancel_reason"])
     settle_customer_fee(booking, fee, f"Cancellation: {reason}", actor)
     release_added_dues(booking)
-    notify(booking.customer, "booking_cancelled", "Booking cancelled",
-           f"Booking {booking.booking_no} was cancelled. {('Fee: ₹%s' % fee) if fee else ''}".strip(), booking_id=booking.id)
+    if by == "system" and reason.startswith(NO_PRO_REASON):
+        notify(booking.customer, "no_pro_available", "No professional available right now",
+               f"No professional is available for {booking.service.name} at the moment. Please try again in some time"
+               f"{' — your payment will be refunded in full' if booking.amount_paid > 0 else ''}.", booking_id=booking.id)
+    else:
+        notify(booking.customer, "booking_cancelled", "Booking cancelled",
+               f"Booking {booking.booking_no} was cancelled. {('Fee: ₹%s' % fee) if fee else ''}".strip(), booking_id=booking.id)
     booking.offers.filter(status=BookingOffer.Status.PENDING).update(status=BookingOffer.Status.EXPIRED)
     if by != "partner" and booking.partner_id:
         notify(booking.partner.owner, "booking_cancelled", "Booking cancelled", f"{booking.booking_no}: {reason}", booking_id=booking.id)

@@ -16,6 +16,8 @@ from apps.payments.models import WalletTransaction
 
 from .helpers import login, make_live_partner
 
+NOTE = "Kitchen tap is leaking, please check and fix it."
+
 
 def wallet_sum(partner, kind):
     return sum((t.amount for t in WalletTransaction.objects.filter(wallet__partner=partner, kind=kind)), Decimal("0"))
@@ -41,7 +43,7 @@ class CancelPolicyTests(TestCase):
         client, addr = client or self.cust, addr or self.addr
         svc = Service.objects.get(name=service_name)
         item = partner.rate_card.filter(service_item__service=svc).order_by("price").first().service_item_id
-        r = client.post("/api/v1/bookings/", {"service_id": svc.id, "partner_id": partner.id, "address_id": addr,
+        r = client.post("/api/v1/bookings/", {"notes": NOTE, "service_id": svc.id, "partner_id": partner.id, "address_id": addr,
                                               "items": [{"service_item": item, "quantity": qty}],
                                               "scheduled_start": self.slot(), "payment_mode": mode}, format="json")
         self.assertEqual(r.status_code, 201, r.data)
@@ -114,7 +116,7 @@ class CancelPolicyTests(TestCase):
         self.assertEqual(nb.previous_dues, fee)
         pro = self.dispatch(nid, "9000000002", upto="arrived")
         pro.post(f"/api/v1/bookings/{nid}/start/", {"otp": nb.start_otp}, format="json")
-        r = pro.post(f"/api/v1/bookings/{nid}/complete/", {"otp": nb.end_otp}, format="json")
+        r = pro.post(f"/api/v1/bookings/{nid}/complete/", {"otp": nb.end_otp, "payment_collected": True}, format="json")
         self.assertEqual(r.data["status"], "completed", r.data)
         self.assertEqual(CustomerDue.objects.get(source_booking_id=bid).status, "recovered")
         comp = (fee * 80 / 100).quantize(Decimal("0.01"))
@@ -183,7 +185,8 @@ class CancelPolicyTests(TestCase):
     def test_freed_slot_is_backfilled_and_customer_gets_half_fee_back(self):
         # P has one carpenter, Q is a second carpenter partner a little further away
         p = make_live_partner("9222200001", "Solo Carpentry", 28.6260, 77.2190, service_names=("Carpenter",))
-        make_live_partner("9222200002", "Other Carpentry", 28.6400, 77.2250, service_names=("Carpenter",))
+        q = make_live_partner("9222200002", "Other Carpentry", 28.6400, 77.2250, service_names=("Carpenter",))
+        make_live_partner("9222200003", "Third Carpentry", 28.6450, 77.2300, service_names=("Carpenter",))
         bid = self.book_direct(p, service_name="Carpenter")
         self.dispatch(bid, "9222200001")
 
@@ -194,11 +197,13 @@ class CancelPolicyTests(TestCase):
         oc = login("9333300001")
         oaddr = oc.get("/api/v1/addresses/").data[0]["id"]
         carp = Service.objects.get(name="Carpenter")
-        item = carp.items.order_by("default_price").first()
-        r = oc.post("/api/v1/bookings/", {"service_id": carp.id, "address_id": oaddr, "items": [{"service_item": item.id}],
+        item = q.rate_card.filter(service_item__service=carp).first().service_item_id
+        r = oc.post("/api/v1/bookings/", {"notes": NOTE, "service_id": carp.id,
+                                          "partner_id": q.id, "address_id": oaddr, "items": [{"service_item": item}],
                                           "scheduled_start": self.slot(), "payment_mode": "cash"}, format="json")
-        self.assertEqual(r.data["status"], "searching", r.data)
         job = r.data["id"]
+        login("9222200002").post(f"/api/v1/bookings/{job}/reject/", {"reason": "Busy"}, format="json")
+        self.assertEqual(Booking.objects.get(pk=job).status, "searching")
         self.assertFalse(BookingOffer.objects.filter(booking_id=job, partner=p).exists())
 
         # customer cancels late -> P's professional is free -> P gets the open job
@@ -245,7 +250,7 @@ class UpiQrTests(TestCase):
         svc = Service.objects.get(name="Plumber")
         item = quickfix.rate_card.filter(service_item__service=svc).first().service_item_id
         addr = cust.get("/api/v1/addresses/").data[0]["id"]
-        bid = cust.post("/api/v1/bookings/", {"service_id": svc.id, "partner_id": quickfix.id, "address_id": addr,
+        bid = cust.post("/api/v1/bookings/", {"notes": NOTE, "service_id": svc.id, "partner_id": quickfix.id, "address_id": addr,
                                               "items": [{"service_item": item}], "scheduled_start": t.isoformat(),
                                               "payment_mode": "cash"}, format="json").data["id"]
         partner = login("9000000002")

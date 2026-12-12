@@ -46,7 +46,9 @@ def post_completion(booking):
     if hasattr(booking, "commission"):
         return booking.commission
     materials = sum((i.total for i in booking.items.filter(is_material=True, addon_status="approved")), Decimal("0"))
-    service_value = money(booking.subtotal + booking.visit_charge + booking.addons_total - materials - booking.partner_discount_share)
+    from apps.bookings.services import booking_visit_due
+    service_value = money(booking.subtotal + booking_visit_due(booking) + booking.addons_total - materials
+                          - booking.partner_discount_share)
     pct = commission_percent(booking)
     commission = money(service_value * pct / 100)
     gst = money(commission * Decimal(str(get_setting("gst_percent"))) / 100)

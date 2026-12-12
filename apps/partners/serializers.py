@@ -69,7 +69,12 @@ class PartnerServiceSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = PartnerService
-        fields = ["id", "service", "service_name", "is_active", "created_at"]
+        fields = ["id", "service", "service_name", "is_active", "visit_charge", "created_at"]
+
+    def validate_visit_charge(self, v):
+        if v < 0:
+            raise serializers.ValidationError("Visit charge cannot be negative.")
+        return v
 
 
 class PartnerDocumentSerializer(serializers.ModelSerializer):
@@ -127,12 +132,10 @@ class RateCardItemSerializer(serializers.ModelSerializer):
         exclude = ["partner"]
 
     def validate(self, attrs):
-        item = attrs.get("service_item") or self.instance.service_item
+        # Partners set their own price (admin price removed); it only has to be a positive amount.
         price = attrs.get("price", getattr(self.instance, "price", None))
-        if item.price_floor is not None and price < item.price_floor:
-            raise serializers.ValidationError({"price": f"PRICE_OUT_OF_RANGE: minimum is {item.price_floor}"})
-        if item.price_ceiling is not None and price > item.price_ceiling:
-            raise serializers.ValidationError({"price": f"PRICE_OUT_OF_RANGE: maximum is {item.price_ceiling}"})
+        if price is None or price <= 0:
+            raise serializers.ValidationError({"price": "Enter your price for this item."})
         return attrs
 
 
@@ -229,3 +232,29 @@ class AdminPartnerSerializer(PartnerProfileSerializer):
     def get_subscription(self, obj):
         sub = obj.active_subscription()
         return {"plan": sub.plan.name, "end_date": sub.end_date, "status": sub.status} if sub else None
+
+
+class AdminPartnerDetailSerializer(AdminPartnerSerializer):
+    """Admin 3: everything about one partner on one page — profile, documents, bank, services and team."""
+
+    documents = serializers.SerializerMethodField()
+    bank_account = serializers.SerializerMethodField()
+    services_detail = serializers.SerializerMethodField()
+    team = serializers.SerializerMethodField()
+
+    def get_documents(self, obj):
+        return PartnerDocumentSerializer(obj.documents.all(), many=True, context=self.context).data
+
+    def get_bank_account(self, obj):
+        bank = getattr(obj, "bank_account", None)
+        return BankAccountSerializer(bank, context=self.context).data if bank else None
+
+    def get_services_detail(self, obj):
+        return [{"service": ps.service.name, "is_active": ps.is_active, "visit_charge": ps.visit_charge,
+                 "rate_items": obj.rate_card.filter(service_item__service=ps.service, is_active=True).count()}
+                for ps in PartnerService.objects.filter(partner=obj).select_related("service")]
+
+    def get_team(self, obj):
+        return [{"id": c.id, "name": c.name, "phone": c.phone, "verification_status": c.verification_status,
+                 "status": c.status, "skills": [s.name for s in c.skills.all()]} for c in obj.coworkers.all()]
+

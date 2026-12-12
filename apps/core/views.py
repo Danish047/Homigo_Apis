@@ -51,6 +51,18 @@ class AuditLogViewSet(mixins.ListModelMixin, viewsets.GenericViewSet):
     filterset_fields = ["action", "entity"]
 
 
+class SupportContactView(APIView):
+    """GET /public/support/ -> phone numbers for the in-app Call support and SOS buttons."""
+
+    permission_classes = [permissions.AllowAny]
+    authentication_classes = []
+
+    def get(self, request):
+        from .config_defaults import get_setting
+        return Response({"support_phone": get_setting("support_phone") or "",
+                         "emergency_phone": get_setting("emergency_phone") or "112"})
+
+
 class PublicStatsView(APIView):
     """Real platform numbers for the public website (cached 10 min)."""
 

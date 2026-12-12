@@ -37,7 +37,9 @@ def compute_discount(code, user, service, partner, order_value):
             fail("You have already used this coupon.")
         if offer.first_booking_only:
             from apps.bookings.models import Booking
-            if Booking.objects.filter(customer=user, status="completed").exists():
+            # Valid only while the customer has no earlier booking (cancelled ones don't count): a coupon not
+            # used on the first booking cannot be used on the 2nd or 3rd.
+            if Booking.objects.filter(customer=user).exclude(status="cancelled").exists():
                 fail("This coupon is valid on your first booking only.")
     if offer.discount_type == Offer.DiscountType.FLAT:
         discount = offer.value
