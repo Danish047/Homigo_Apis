@@ -12,6 +12,8 @@ from apps.bookings.models import Booking
 from apps.partners.models import AreaPartner, Coworker
 from apps.payments.models import CommissionLedger, PartnerWallet
 
+NOTE = "Kitchen tap is leaking, please check and fix it."
+
 
 @override_settings(OTP_DEBUG=True, PAYMENT_GATEWAY="mock")
 class FlowTests(TestCase):
@@ -65,7 +67,7 @@ class FlowTests(TestCase):
         avail = cust.get(f"/api/v1/services/{plumber}/availability/?lat=28.625&lng=77.218").data
         item = avail["partner"]["rate_card"][0]["service_item"]
         addr = cust.get("/api/v1/addresses/").data[0]["id"]
-        r = cust.post("/api/v1/bookings/", {"service_id": plumber, "partner_id": avail["partner"]["id"], "address_id": addr, "items": [{"service_item": item, "quantity": 2}],
+        r = cust.post("/api/v1/bookings/", {"notes": NOTE, "service_id": plumber, "partner_id": avail["partner"]["id"], "address_id": addr, "items": [{"service_item": item, "quantity": 2}],
                                             "scheduled_start": self.next_slot(), "payment_mode": "cash", "coupon_code": "WELCOME100"}, format="json")
         self.assertEqual(r.status_code, 201, r.data)
         b = r.data
@@ -88,11 +90,11 @@ class FlowTests(TestCase):
         self.assertEqual(r.data["status"], "in_progress")
         r = cw.post(f"/api/v1/bookings/{bid}/addons/", {"name": "PVC pipe", "price": "120", "is_material": True}, format="json")
         addon = [i for i in r.data["items"] if i["is_addon"]][0]
-        blocked = cw.post(f"/api/v1/bookings/{bid}/complete/", {"otp": otp.end_otp}, format="json")
+        blocked = cw.post(f"/api/v1/bookings/{bid}/complete/", {"otp": otp.end_otp, "payment_collected": True}, format="json")
         self.assertEqual(blocked.data["code"], "ADDON_PENDING")
         r = cust.post(f"/api/v1/bookings/{bid}/addons/{addon['id']}/approve/")
         self.assertEqual(Decimal(r.data["addons_total"]), Decimal("120.00"))
-        r = cw.post(f"/api/v1/bookings/{bid}/complete/", {"otp": otp.end_otp}, format="json")
+        r = cw.post(f"/api/v1/bookings/{bid}/complete/", {"otp": otp.end_otp, "payment_collected": True}, format="json")
         self.assertEqual(r.data["status"], "completed", r.data)
         ledger = CommissionLedger.objects.get(booking_id=bid)
         self.assertEqual(ledger.commission_percent, Decimal("15.00"))  # Standard plan
@@ -111,7 +113,7 @@ class FlowTests(TestCase):
         avail = cust.get(f"/api/v1/services/{elec}/availability/?lat=28.625&lng=77.218").data
         item = avail["partner"]["rate_card"][0]["service_item"]
         addr = cust.get("/api/v1/addresses/").data[0]["id"]
-        r = cust.post("/api/v1/bookings/", {"service_id": elec, "partner_id": avail["partner"]["id"], "address_id": addr, "items": [{"service_item": item}],
+        r = cust.post("/api/v1/bookings/", {"notes": NOTE, "service_id": elec, "partner_id": avail["partner"]["id"], "address_id": addr, "items": [{"service_item": item}],
                                             "scheduled_start": self.next_slot(), "payment_mode": "online"}, format="json")
         self.assertEqual(r.data["status"], "payment_pending")
         pay = cust.post("/api/v1/payments/initiate/", {"purpose": "booking", "booking_id": r.data["id"]}, format="json").data
@@ -130,7 +132,7 @@ class FlowTests(TestCase):
         plumber = self.svc("Plumber")
         avail = cust.get(f"/api/v1/services/{plumber}/availability/?lat=28.625&lng=77.218").data
         addr = cust.get("/api/v1/addresses/").data[0]["id"]
-        r = cust.post("/api/v1/bookings/", {"service_id": plumber, "address_id": addr, "partner_id": avail["partner"]["id"],
+        r = cust.post("/api/v1/bookings/", {"notes": NOTE, "service_id": plumber, "address_id": addr, "partner_id": avail["partner"]["id"],
                                             "items": [{"service_item": avail["partner"]["rate_card"][0]["service_item"]}],
                                             "scheduled_start": self.next_slot()}, format="json")
         partner.post(f"/api/v1/bookings/{r.data['id']}/reject/", {"reason": "Busy"}, format="json")
@@ -173,9 +175,10 @@ class FlowTests(TestCase):
         p = self.login("9000000002")
         from apps.catalogue.models import ServiceItem
         item = ServiceItem.objects.filter(service__name="AC Mechanic").first()
+        r = p.post("/api/v1/partner/rate-card/", {"service_item": item.id, "price": "0"}, format="json")
+        self.assertEqual(r.status_code, 400)  # partner sets any positive price; admin min/max removed
         r = p.post("/api/v1/partner/rate-card/", {"service_item": item.id, "price": "1"}, format="json")
-        self.assertEqual(r.status_code, 400)
-        self.assertIn("PRICE_OUT_OF_RANGE", str(r.data))
+        self.assertEqual(r.status_code, 201, r.data)
 
     def test_admin_endpoints_forbidden_for_customer(self):
         cust = self.login("9000000005")
@@ -200,7 +203,7 @@ class FlowTests(TestCase):
         plumber = self.svc("Plumber")
         avail = cust.get(f"/api/v1/services/{plumber}/availability/?lat=28.625&lng=77.218").data
         addr = cust.get("/api/v1/addresses/").data[0]["id"]
-        b = cust.post("/api/v1/bookings/", {"service_id": plumber, "address_id": addr, "partner_id": avail["partner"]["id"],
+        b = cust.post("/api/v1/bookings/", {"notes": NOTE, "service_id": plumber, "address_id": addr, "partner_id": avail["partner"]["id"],
                                             "items": [{"service_item": avail["partner"]["rate_card"][0]["service_item"]}],
                                             "scheduled_start": self.next_slot()}, format="json").data
         partner.post(f"/api/v1/bookings/{b['id']}/accept/")
