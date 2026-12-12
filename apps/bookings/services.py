@@ -12,7 +12,9 @@ from apps.core.utils import audit, bounding_box, haversine_km, random_otp
 from apps.notifications.services import notify
 from apps.partners.models import AreaPartner, Coworker
 
-from .models import OPEN_STATUSES, Booking, BookingAssignment, BookingItem, BookingOffer, BookingStatus, BookingStatusHistory
+from .models import (
+    OPEN_STATUSES, Booking, BookingAssignment, BookingItem, BookingOffer, BookingStatus, BookingStatusHistory, CustomerDue,
+)
 
 TWO = Decimal("0.01")
 S = BookingStatus
@@ -141,13 +143,22 @@ def build_quote(user, partner, service, items, coupon_code="", bring_supplies=Fa
         offer, discount, partner_share = compute_discount(coupon_code, user, service, partner, subtotal + visit)
     fee = money(get_setting("convenience_fee"))
     tax = money(fee * Decimal(str(get_setting("gst_percent"))) / 100)  # GST on platform fee; service GST per CA advice
-    total = money(subtotal + visit + supplies - discount + fee + tax)
+    dues = open_dues_total(user)
+    total = money(subtotal + visit + supplies - discount + fee + tax + dues)
     return {
         "lines": lines, "subtotal": money(subtotal), "visit_charge": visit, "discount": money(discount),
         "bring_supplies": bring, "supplies_charge": supplies, "supplies_list": service.supplies_list if bring else [],
-        "partner_discount_share": money(partner_share), "convenience_fee": fee, "tax": tax, "total": total,
+        "partner_discount_share": money(partner_share), "convenience_fee": fee, "tax": tax, "previous_dues": dues, "total": total,
         "duration_minutes": max(sum(l["duration"] for l in lines), 30), "offer": offer,
     }
+
+
+def open_dues_total(user):
+    """Unpaid cancellation fees from earlier cash bookings; added to the next booking."""
+    if not getattr(user, "is_authenticated", False):
+        return Decimal("0")
+    return money(sum((d.amount for d in CustomerDue.objects.filter(customer=user, status=CustomerDue.Status.OPEN)),
+                     Decimal("0")))
 
 
 # ---------------- State machine (BR-B1) ----------------
@@ -214,7 +225,8 @@ def create_booking(user, service, partner, address, items, scheduled_start, book
         scheduled_start=scheduled_start, scheduled_end=end, notes=notes, answers=answers or {},
         status=status, payment_mode=payment_mode, subtotal=quote["subtotal"], visit_charge=quote["visit_charge"],
         discount=quote["discount"], partner_discount_share=quote["partner_discount_share"],
-        convenience_fee=quote["convenience_fee"], tax=quote["tax"], total=quote["total"],
+        convenience_fee=quote["convenience_fee"], tax=quote["tax"], previous_dues=quote["previous_dues"],
+        total=quote["total"],
         bring_supplies=quote["bring_supplies"], supplies_charge=quote["supplies_charge"],
         coupon_code=quote["offer"].code if quote["offer"] else "", start_otp=random_otp(4), end_otp=random_otp(4),
     )
@@ -225,6 +237,9 @@ def create_booking(user, service, partner, address, items, scheduled_start, book
         from apps.offers.models import Redemption
         Redemption.objects.create(offer=quote["offer"], user=user, booking=booking, amount=quote["discount"])
         type(quote["offer"]).objects.filter(pk=quote["offer"].pk).update(used_count=quote["offer"].used_count + 1)
+    if quote["previous_dues"] > 0:
+        CustomerDue.objects.filter(customer=user, status=CustomerDue.Status.OPEN).update(
+            status=CustomerDue.Status.ADDED, recovered_in=booking, updated_at=timezone.now())
     BookingStatusHistory.objects.create(booking=booking, to_status=status, actor=user, note="Booking created")
     if status == S.PENDING_ACCEPTANCE:
         send_to_partner(booking)
@@ -316,6 +331,8 @@ def accept_offer(offer, actor):
     booking.partner, booking.distance_km = offer.partner, offer.distance_km
     booking.save(update_fields=["partner", "distance_km"])
     accept(booking, actor)
+    if offer.backfill_for_id:
+        backfill_refund(offer.backfill_for, actor)
     return booking
 
 
@@ -400,7 +417,7 @@ def recalc_total(booking):
     approved = booking.items.filter(is_addon=True, addon_status="approved")
     booking.addons_total = money(sum((i.total for i in approved), Decimal("0")))
     booking.total = money(booking.subtotal + booking.visit_charge + booking.addons_total + booking.supplies_charge
-                          - booking.discount + booking.convenience_fee + booking.tax)
+                          - booking.discount + booking.convenience_fee + booking.tax + booking.previous_dues)
     booking.save(update_fields=["addons_total", "total"])
 
 
@@ -427,26 +444,169 @@ def complete(booking, actor, otp=None, by_customer=False):
            f"Booking {booking.booking_no} is complete. Please rate your experience.", booking_id=booking.id)
 
 
+# ---------------- Late cancel / no-show policy ----------------
+def job_value(booking):
+    return money(booking.subtotal + booking.visit_charge + booking.addons_total + booking.supplies_charge - booking.discount)
+
+
+def lost_time_fee(booking, percent_key):
+    """Fee when the professional's time is lost: the visit charge or a % of the job value, whichever is
+    higher, never above the cap."""
+    base = money(booking.visit_charge or get_setting("late_cancel_fee"))
+    pct = money(job_value(booking) * Decimal(str(get_setting(percent_key))) / 100)
+    return min(max(base, pct), money(get_setting("late_cancel_fee_cap")))
+
+
+def professional_is_late(booking, now=None):
+    now = now or timezone.now()
+    grace = timedelta(minutes=int(get_setting("coworker_late_grace_minutes")))
+    return booking.status in (S.CONFIRMED, S.ASSIGNED, S.ON_THE_WAY) and now > booking.scheduled_start + grace
+
+
 def cancellation_fee(booking, by):
     if by != "customer":
         return Decimal("0")
-    if booking.status in (S.ON_THE_WAY, S.ARRIVED):
-        return money(booking.visit_charge or get_setting("late_cancel_fee"))
+    if professional_is_late(booking):
+        return Decimal("0")  # not the customer's fault
+    if booking.status == S.ARRIVED:
+        return lost_time_fee(booking, "late_cancel_percent_arrived")
+    if booking.status == S.ON_THE_WAY:
+        return lost_time_fee(booking, "late_cancel_percent_on_the_way")
     hours_left = (booking.scheduled_start - timezone.now()).total_seconds() / 3600
     if hours_left < float(get_setting("free_cancel_hours")) and booking.status not in (S.PAYMENT_PENDING, S.SEARCHING, S.PENDING_ACCEPTANCE):
-        return money(get_setting("late_cancel_fee"))
+        return min(money(get_setting("late_cancel_fee")), money(get_setting("late_cancel_fee_cap")))
     return Decimal("0")
 
 
+def fee_to_pay_now(booking, fee):
+    """Part of the cancellation fee not covered by what the customer already paid."""
+    return max(money(fee) - money(booking.amount_paid), Decimal("0"))
+
+
 @transaction.atomic
-def cancel(booking, actor, by, reason, waive_fee=False):
-    fee = Decimal("0") if waive_fee else cancellation_fee(booking, by)
+def cancel_after_fee_paid(booking, actor):
+    """Called when a "cancel_fee" payment succeeds: cancel with the fee that was paid. If the booking can no
+    longer be cancelled (e.g. the job already started), the fee payment is refunded."""
+    from apps.payments.services import refund_booking
+
+    booking = Booking.objects.select_for_update().get(pk=booking.pk)
+    reason = booking.cancel_reason or "Cancelled by customer"
+    if booking.status not in TRANSITIONS or S.CANCELLED not in TRANSITIONS[booking.status]:
+        refund_booking(booking, booking.amount_paid, "Booking could not be cancelled any more", actor)
+        return booking
+    return cancel(booking, actor, "customer", reason, fee=money(booking.amount_paid))
+
+
+def settle_customer_fee(booking, fee, reason, actor=None):
+    """Keep the fee from what was paid and refund the rest. A fee that could not be taken (cash booking)
+    becomes a due on the customer's next booking. The collected part is shared with the partner."""
+    from apps.payments.services import credit_cancel_compensation, refund_booking
+
+    fee = money(fee)
+    booking.cancellation_fee = fee
+    booking.save(update_fields=["cancellation_fee"])
+    collected = min(fee, money(booking.amount_paid))
+    if booking.amount_paid > collected:
+        refund_booking(booking, booking.amount_paid - collected, reason, actor)
+    if fee > collected:
+        CustomerDue.objects.get_or_create(source_booking=booking,
+                                          defaults={"customer": booking.customer, "amount": money(fee - collected)})
+    credit_cancel_compensation(booking, collected)
+
+
+def release_added_dues(booking):
+    """A booking that carried earlier dues was cancelled: those dues wait for the next booking again."""
+    CustomerDue.objects.filter(recovered_in=booking, status=CustomerDue.Status.ADDED).update(
+        status=CustomerDue.Status.OPEN, recovered_in=None, updated_at=timezone.now())
+
+
+def backfill_freed_slot(cancelled):
+    """The professional of a late-cancelled booking is free again: offer nearby open (searching) jobs for
+    the same time to that partner, so the slot can still earn."""
+    partner = cancelled.partner
+    if not partner or cancelled.scheduled_end <= timezone.now():
+        return []
+    service_ids = partner.services.filter(partnerservice__is_active=True).values_list("id", flat=True)
+    jobs = (Booking.objects.filter(status=S.SEARCHING, service_id__in=list(service_ids),
+                                   scheduled_start__lt=cancelled.scheduled_end, scheduled_end__gt=cancelled.scheduled_start)
+            .exclude(offers__partner=partner).select_related("service")[:5])
+    offers = []
+    for job in jobs:
+        match = [d for p, d in broadcast_candidates(job.service, job.latitude, job.longitude, job.scheduled_start,
+                                                    job.scheduled_end, job.payment_mode) if p.pk == partner.pk]
+        if not match:
+            continue
+        expires = job.sla_due_at or timezone.now() + timedelta(minutes=int(get_setting("broadcast_round_minutes")))
+        offers.append(BookingOffer.objects.create(booking=job, partner=partner, round=job.broadcast_round or 1,
+                                                  distance_km=match[0], expires_at=expires, backfill_for=cancelled))
+        notify(partner.owner, "job_request", f"New job request: {job.service.name}",
+               f"Your professional is free after {cancelled.booking_no} was cancelled. "
+               f"{timezone.localtime(job.scheduled_start):%d %b, %I:%M %p} · {match[0]} km away. "
+               "First partner to accept gets the job.", booking_id=job.id)
+    return offers
+
+
+def backfill_refund(cancelled, actor=None):
+    """The freed slot got a new job, so the customer of the cancelled booking gets part of the fee back
+    and the partner's compensation is reduced in the same ratio."""
+    from apps.payments.services import refund_booking, wallet_post
+
+    cancelled = Booking.objects.select_for_update().get(pk=cancelled.pk)
+    fee = money(cancelled.cancellation_fee)
+    if fee <= 0 or cancelled.fee_refunded > 0:
+        return Decimal("0")
+    part = money(fee * Decimal(str(get_setting("backfill_refund_percent"))) / 100)
+    if part <= 0:
+        return Decimal("0")
+    due = CustomerDue.objects.filter(source_booking=cancelled).exclude(status=CustomerDue.Status.RECOVERED).first()
+    if due:
+        due.amount = money(max(due.amount - part, Decimal("0")))
+        if due.amount <= 0:
+            due.status = CustomerDue.Status.WAIVED
+        due.save(update_fields=["amount", "status", "updated_at"])
+        if due.recovered_in_id:
+            target = due.recovered_in
+            target.previous_dues = money(max(target.previous_dues - part, Decimal("0")))
+            target.save(update_fields=["previous_dues"])
+            recalc_total(target)
+    else:
+        refund_booking(cancelled, part, f"Slot of {cancelled.booking_no} was filled by another job", actor)
+        if cancelled.compensation_amount > 0:
+            claw = money(cancelled.compensation_amount * part / fee)
+            wallet_post(cancelled.partner, -claw, "cancel_compensation_adjust",
+                        f"Slot of {cancelled.booking_no} was filled by a new job", cancelled)
+            cancelled.compensation_amount = money(cancelled.compensation_amount - claw)
+    cancelled.fee_refunded = part
+    cancelled.save(update_fields=["fee_refunded", "compensation_amount"])
+    notify(cancelled.customer, "fee_refund", "Part of your cancellation fee is back",
+           f"The professional's slot from {cancelled.booking_no} got another job, so ₹{part} of the fee is waived.",
+           booking_id=cancelled.id)
+    return part
+
+
+@transaction.atomic
+def no_show(booking, actor, note="Customer not available"):
+    """Professional reached the address but the customer was not available."""
+    transition(booking, S.NO_SHOW, actor, note)
+    settle_customer_fee(booking, lost_time_fee(booking, "late_cancel_percent_arrived"), f"No-show: {note}", actor)
+    release_added_dues(booking)
+    backfill_freed_slot(booking)
+    notify(booking.customer, "booking_no_show", "Marked as no-show",
+           f"The professional could not meet you for {booking.booking_no}. Fee: ₹{booking.cancellation_fee}.",
+           booking_id=booking.id)
+    return booking
+
+
+@transaction.atomic
+def cancel(booking, actor, by, reason, waive_fee=False, fee=None):
+    if fee is None:
+        fee = Decimal("0") if waive_fee else cancellation_fee(booking, by)
+    freed_slot = by == "customer" and booking.partner_id and booking.status not in (S.PAYMENT_PENDING, S.SEARCHING)
     transition(booking, S.CANCELLED, actor, f"Cancelled by {by}: {reason}")
-    booking.cancelled_by, booking.cancel_reason, booking.cancellation_fee = by, reason, fee
-    booking.save(update_fields=["cancelled_by", "cancel_reason", "cancellation_fee"])
-    if booking.amount_paid > 0:
-        from apps.payments.services import refund_booking
-        refund_booking(booking, booking.amount_paid - fee, f"Cancellation: {reason}", actor)
+    booking.cancelled_by, booking.cancel_reason = by, reason
+    booking.save(update_fields=["cancelled_by", "cancel_reason"])
+    settle_customer_fee(booking, fee, f"Cancellation: {reason}", actor)
+    release_added_dues(booking)
     notify(booking.customer, "booking_cancelled", "Booking cancelled",
            f"Booking {booking.booking_no} was cancelled. {('Fee: ₹%s' % fee) if fee else ''}".strip(), booking_id=booking.id)
     booking.offers.filter(status=BookingOffer.Status.PENDING).update(status=BookingOffer.Status.EXPIRED)
@@ -456,3 +616,6 @@ def cancel(booking, actor, by, reason, waive_fee=False):
         notify(c.user, "job_cancelled", "Job cancelled", f"{booking.booking_no} was cancelled.", booking_id=booking.id)
     if by == "admin":
         audit(actor, "booking_force_cancel", booking, reason=reason)
+    if freed_slot:
+        backfill_freed_slot(booking)
+    return booking

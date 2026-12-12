@@ -12,7 +12,8 @@ class PaymentSerializer(serializers.ModelSerializer):
 
 
 class InitiatePaymentSerializer(serializers.Serializer):
-    purpose = serializers.ChoiceField(choices=["booking", "subscription", "wallet_topup", "tip"])
+    purpose = serializers.ChoiceField(choices=["booking", "subscription", "wallet_topup", "tip", "cancel_fee"])
+    reason = serializers.CharField(required=False, allow_blank=True, max_length=255)
     tip_id = serializers.IntegerField(required=False)
     booking_id = serializers.IntegerField(required=False)
     subscription_id = serializers.IntegerField(required=False)

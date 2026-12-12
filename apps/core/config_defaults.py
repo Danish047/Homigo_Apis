@@ -14,6 +14,13 @@ DEFAULTS = {
     "working_hours_end": "20:00",
     "free_cancel_hours": 4,
     "late_cancel_fee": 99,
+    # Late cancel / no-show policy (customer pays only when the professional's time was really lost)
+    "late_cancel_percent_on_the_way": 20,  # % of job value once the professional has left
+    "late_cancel_percent_arrived": 40,  # % of job value after arrival, and for customer no-show
+    "late_cancel_fee_cap": 500,  # upper limit for any customer cancellation fee
+    "coworker_late_grace_minutes": 30,  # professional this late -> customer cancels free
+    "cancel_compensation_percent": 80,  # share of a collected fee credited to the partner for the professional
+    "backfill_refund_percent": 50,  # fee refunded to the customer when the freed slot gets a new job
     "subscription_grace_days": 7,
     "cash_limit": 5000,
     "dispute_window_hours": 48,

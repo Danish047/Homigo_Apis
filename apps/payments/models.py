@@ -10,6 +10,7 @@ class Payment(TimeStampedModel):
         SUBSCRIPTION = "subscription", "Partner subscription"
         WALLET_TOPUP = "wallet_topup", "Wallet top-up"
         TIP = "tip", "Tip for professional"
+        CANCEL_FEE = "cancel_fee", "Cancellation fee"
 
     class Status(models.TextChoices):
         CREATED = "created", "Created"

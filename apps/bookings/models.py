@@ -80,6 +80,11 @@ class Booking(TimeStampedModel):
     cancelled_by = models.CharField(max_length=20, blank=True)
     cancel_reason = models.TextField(blank=True)
     cancellation_fee = models.DecimalField(max_digits=10, decimal_places=2, default=0)
+    # Late cancel policy: fee share credited to the partner for the professional, fee given back after backfill,
+    # and earlier unpaid (cash) cancellation fees added to this booking's total
+    compensation_amount = models.DecimalField(max_digits=10, decimal_places=2, default=0)
+    fee_refunded = models.DecimalField(max_digits=10, decimal_places=2, default=0)
+    previous_dues = models.DecimalField(max_digits=10, decimal_places=2, default=0)
     fallback_count = models.PositiveSmallIntegerField(default=0)
     rejected_partner_ids = models.JSONField(default=list, blank=True)
     cash_collected = models.BooleanField(default=False)
@@ -162,6 +167,8 @@ class BookingOffer(models.Model):
     expires_at = models.DateTimeField()
     responded_at = models.DateTimeField(null=True, blank=True)
     decline_reason = models.CharField(max_length=255, blank=True)
+    # Set when this offer went to a partner whose professional was freed by a late customer cancellation
+    backfill_for = models.ForeignKey(Booking, null=True, blank=True, on_delete=models.SET_NULL, related_name="backfill_offers")
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -170,3 +177,26 @@ class BookingOffer(models.Model):
 
     def __str__(self):
         return f"{self.booking} -> {self.partner} ({self.status})"
+
+
+class CustomerDue(TimeStampedModel):
+    """A cancellation fee the customer could not pay at cancel time (cash booking).
+    It is added to the customer's next booking and paid to the partner when that booking completes."""
+
+    class Status(models.TextChoices):
+        OPEN = "open", "Open"
+        ADDED = "added", "Added to a booking"
+        RECOVERED = "recovered", "Recovered"
+        WAIVED = "waived", "Waived"
+
+    customer = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="dues")
+    source_booking = models.OneToOneField(Booking, on_delete=models.CASCADE, related_name="due")
+    amount = models.DecimalField(max_digits=10, decimal_places=2)
+    status = models.CharField(max_length=10, choices=Status.choices, default=Status.OPEN)
+    recovered_in = models.ForeignKey(Booking, null=True, blank=True, on_delete=models.SET_NULL, related_name="recovered_dues")
+
+    class Meta:
+        ordering = ["created_at"]
+
+    def __str__(self):
+        return f"{self.customer} owes {self.amount} ({self.status})"

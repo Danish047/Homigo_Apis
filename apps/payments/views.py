@@ -38,6 +38,18 @@ class InitiatePaymentView(APIView):
             if b.status == "cancelled":
                 raise BusinessError("BOOKING_CANCELLED", "Booking is cancelled.")
             kwargs.update(booking=b, amount=b.total - b.amount_paid)
+        elif d["purpose"] == "cancel_fee":
+            from apps.bookings import services as booking_svc
+            b = get_object_or_404(Booking, pk=d.get("booking_id"), customer=request.user)
+            due = booking_svc.fee_to_pay_now(b, booking_svc.cancellation_fee(b, "customer"))
+            if b.status in ("cancelled", "completed", "no_show") or due <= 0:
+                raise BusinessError("NOTHING_TO_PAY", "No cancellation fee to pay. Cancel the booking directly.")
+            reason = (d.get("reason") or "").strip()
+            if not reason:
+                raise BusinessError("REASON_REQUIRED", "Please give a reason.")
+            b.cancel_reason = reason
+            b.save(update_fields=["cancel_reason"])
+            kwargs.update(booking=b, amount=due)
         elif d["purpose"] == "tip":
             tip = get_object_or_404(Tip, pk=d.get("tip_id"), customer=request.user)
             if tip.status != "pending":
@@ -100,14 +112,34 @@ class RazorpayWebhookView(APIView):
             payment = Payment.objects.filter(gateway_order_id=entity.get("order_id")).first()
             if payment:
                 mark_success(payment, entity.get("id"), raw=entity)
+        elif event.get("event") == "qr_code.credited":
+            qr = event["payload"]["qr_code"]["entity"]
+            paid = event["payload"].get("payment", {}).get("entity", {})
+            ref = str((qr.get("notes") or {}).get("payment_id", ""))
+            payment = Payment.objects.filter(pk=int(ref)).first() if ref.isdigit() else None
+            if payment and paid.get("amount") == int(payment.amount * 100):
+                mark_success(payment, paid.get("id", ""), raw={"qr_id": qr.get("id"), **paid})
         return Response({"ok": True})
 
 
-class MyPaymentsView(mixins.ListModelMixin, viewsets.GenericViewSet):
+class MyPaymentsView(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.GenericViewSet):
+    """GET /payments/<id>/ is polled by the QR screen until the status becomes 'success'."""
+
     serializer_class = PaymentSerializer
 
     def get_queryset(self):
         return Payment.objects.filter(user=self.request.user).select_related("booking")
+
+    @action(detail=True, methods=["post"])
+    def qr(self, request, pk=None):
+        """UPI QR code for a payment that is still open (scan and pay with any UPI app)."""
+        payment = self.get_object()
+        if payment.status != Payment.Status.CREATED:
+            raise BusinessError("NOTHING_TO_PAY", "This payment is already closed.")
+        qr = gateway.create_upi_qr(payment)
+        payment.raw = {**(payment.raw or {}), "qr_id": qr["qr_id"]}
+        payment.save(update_fields=["raw"])
+        return Response({"payment_id": payment.id, "amount": payment.amount, **qr})
 
 
 class PartnerEarningsView(APIView):

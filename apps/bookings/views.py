@@ -92,7 +92,7 @@ class PricePreviewView(APIView):
         return Response({
             "lines": [{k: v for k, v in l.items() if k != "service_item"} | {"service_item": l["service_item"].id} for l in q["lines"]],
             **{k: q[k] for k in ("subtotal", "visit_charge", "discount", "convenience_fee", "tax", "total", "duration_minutes",
-                                 "bring_supplies", "supplies_charge", "supplies_list")},
+                                 "bring_supplies", "supplies_charge", "supplies_list", "previous_dues")},
             "coupon": q["offer"].code if q["offer"] else None,
         })
 
@@ -277,7 +277,7 @@ class BookingViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.Cr
     def no_show(self, request, pk=None):
         self._require("coworker", "partner")
         b = self.get_object()
-        svc.transition(b, S.NO_SHOW, request.user, request.data.get("note", "Customer not available"))
+        svc.no_show(b, request.user, request.data.get("note", "Customer not available"))
         return self._ok(b)
 
     # ---- customer actions ----
@@ -320,7 +320,8 @@ class BookingViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.Cr
     def cancel_preview(self, request, pk=None):
         b = self.get_object()
         role = "admin" if request.user.is_superuser else request.user.user_type
-        return Response({"fee": svc.cancellation_fee(b, role), "refund": max(b.amount_paid - svc.cancellation_fee(b, role), 0)})
+        fee = svc.cancellation_fee(b, role)
+        return Response({"fee": fee, "refund": max(b.amount_paid - fee, 0), "pay_now": svc.fee_to_pay_now(b, fee)})
 
     @action(detail=True, methods=["post"])
     def cancel(self, request, pk=None):
@@ -330,6 +331,12 @@ class BookingViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.Cr
         reason = request.data.get("reason", "").strip()
         if not reason:
             raise BusinessError("REASON_REQUIRED", "Please give a reason.")
+        if role == "customer":
+            due = svc.fee_to_pay_now(b, svc.cancellation_fee(b, role))
+            if due > 0:
+                # Cash / unpaid booking: the customer pays the cancellation fee first (payments purpose
+                # "cancel_fee"); the booking is cancelled as soon as that payment succeeds.
+                raise BusinessError("CANCEL_FEE_REQUIRED", f"Pay the cancellation fee of ₹{due} to cancel this booking.", 402)
         svc.cancel(b, request.user, role, reason)
         return self._ok(b)
 
