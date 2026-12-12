@@ -50,6 +50,7 @@ class AvailabilityView(APIView):
         def pack(p, d):
             data = PublicPartnerSerializer(p, context={"request": request}).data
             data["distance_km"] = d
+            data["visit_charge"] = svc.partner_visit_charge(p, service)
             data["rate_card"] = RateCardItemSerializer(
                 p.rate_card.filter(is_active=True, service_item__service=service).select_related("service_item"),
                 many=True).data
@@ -92,7 +93,7 @@ class PricePreviewView(APIView):
         return Response({
             "lines": [{k: v for k, v in l.items() if k != "service_item"} | {"service_item": l["service_item"].id} for l in q["lines"]],
             **{k: q[k] for k in ("subtotal", "visit_charge", "discount", "convenience_fee", "tax", "total", "duration_minutes",
-                                 "bring_supplies", "supplies_charge", "supplies_list", "previous_dues")},
+                                 "bring_supplies", "supplies_charge", "supplies_list", "previous_dues", "visit_charge_due")},
             "coupon": q["offer"].code if q["offer"] else None,
         })
 
@@ -142,10 +143,8 @@ class BookingViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.Cr
             if not live or dist > float(partner.service_radius_km):
                 raise BusinessError("PARTNER_NOT_AVAILABLE", "This provider does not serve your address.")
         else:
-            # Gap P1: no provider chosen -> broadcast to the nearest partners, first to accept wins.
-            if not svc.find_partners(service, address.latitude, address.longitude, limit=1):
-                raise BusinessError("SERVICE_NOT_AVAILABLE_AT_LOCATION", "No provider serves this address yet.", 404)
-            partner, dist = None, 0
+            # Prices come only from each partner's own rate card, so the customer must choose a provider.
+            raise BusinessError("PARTNER_REQUIRED", "Choose a provider to see prices and book.")
         booking = svc.create_booking(
             request.user, service, partner, address, d["items"], d["scheduled_start"], d["booking_type"],
             d["payment_mode"], d["notes"], d["answers"], d["coupon_code"], round(dist, 2), d.get("bring_supplies", False),
@@ -201,7 +200,8 @@ class BookingViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.Cr
     # ---- coworker actions ----
     @action(detail=True, methods=["post"], url_path="on-the-way")
     def on_the_way(self, request, pk=None):
-        self._require("coworker", "partner")
+        # Only the assigned professional starts travel; assigning keeps the booking in "Assigned".
+        self._require("coworker")
         b = self.get_object()
         svc.check_not_too_early(b)
         svc.transition(b, S.ON_THE_WAY, request.user, "On the way")
@@ -240,7 +240,9 @@ class BookingViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.Cr
         if request.data.get("service_item"):
             item = get_object_or_404(ServiceItem, pk=request.data["service_item"], service=b.service)
             rate = b.partner.rate_card.filter(service_item=item, is_active=True).first()
-            price = rate.price if rate else item.default_price
+            if not rate:
+                raise BusinessError("ITEM_NOT_OFFERED", f"'{item.name}' is not on your rate card. Add it with a custom price.")
+            price = rate.price
             name, is_material = item.name, False
         else:
             name = request.data.get("name", "").strip()
@@ -260,6 +262,13 @@ class BookingViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.Cr
     def complete(self, request, pk=None):
         self._require("coworker", "partner")
         b = self.get_object()
+        if b.payment_mode == "cash" and not b.cash_collected:
+            # Coworker 2: "Payment taken" must be ticked before a cash job can be completed.
+            if str(request.data.get("payment_collected", "")).lower() not in ("true", "1", "yes"):
+                raise BusinessError("PAYMENT_NOT_CONFIRMED",
+                                    "Tick 'Payment taken' after collecting the payment to complete the job.")
+            b.cash_collected = True
+            b.save(update_fields=["cash_collected"])
         svc.complete(b, request.user, otp=request.data.get("otp", ""))
         return self._ok(b)
 
