@@ -9,12 +9,14 @@ from rest_framework.views import APIView
 from apps.core.exceptions import BusinessError
 from apps.core.permissions import IsPartner, IsPlatformAdmin
 from apps.core.utils import audit
+from apps.notifications.services import notify
 
 from .models import (
     AreaPartner, Coworker, CoworkerDocument, PartnerBankAccount, PartnerDocument, PartnerService,
     RateCardItem, VerificationCase, VerificationStatus,
 )
 from .serializers import (
+    AdminPartnerDetailSerializer,
     AdminPartnerSerializer, BankAccountSerializer, CoworkerDocumentSerializer, CoworkerSerializer,
     PartnerDocumentSerializer, PartnerProfileSerializer, PartnerServiceSerializer, PublicCoworkerSerializer,
     PublicPartnerSerializer, RateCardItemSerializer, VerificationCaseSerializer,
@@ -98,8 +100,30 @@ class PartnerServiceViewSet(viewsets.ModelViewSet):
     def perform_create(self, serializer):
         partner = get_partner(self.request)
         svc = serializer.validated_data["service"]
-        obj, _ = PartnerService.objects.update_or_create(partner=partner, service=svc, defaults={"is_active": True})
+        self._check_plan_limit(partner, exclude_service=svc)
+        defaults = {"is_active": True}
+        if "visit_charge" in serializer.validated_data:
+            defaults["visit_charge"] = serializer.validated_data["visit_charge"]
+        obj, _ = PartnerService.objects.update_or_create(partner=partner, service=svc, defaults=defaults)
         serializer.instance = obj
+
+    def perform_update(self, serializer):
+        if serializer.validated_data.get("is_active") and not serializer.instance.is_active:
+            self._check_plan_limit(serializer.instance.partner, exclude_service=serializer.instance.service)
+        serializer.save()
+
+    @staticmethod
+    def _check_plan_limit(partner, exclude_service=None):
+        """Partner 7: the subscription plan decides how many services a partner can offer."""
+        sub = partner.active_subscription()
+        limit = sub.plan.max_services if sub else None
+        if not limit:
+            return
+        active = PartnerService.objects.filter(partner=partner, is_active=True).exclude(service=exclude_service).count()
+        if active >= limit:
+            raise BusinessError("PLAN_SERVICE_LIMIT",
+                                f"Your {sub.plan.name} plan allows {limit} service{'s' if limit > 1 else ''}. "
+                                "Upgrade your plan to add more.", 403)
 
 
 class PartnerDocumentViewSet(viewsets.ModelViewSet):
@@ -115,7 +139,7 @@ class PartnerDocumentViewSet(viewsets.ModelViewSet):
         serializer.save(partner=get_partner(self.request))
 
     def perform_update(self, serializer):
-        serializer.save(status="pending", reason="")
+        serializer.save(status="pending", reason=resubmitted_remark(serializer.instance))
 
 
 class BankAccountView(APIView):
@@ -245,6 +269,17 @@ class CoworkerDocumentViewSet(viewsets.ModelViewSet):
             raise BusinessError("NOT_YOUR_COWORKER", "Coworker not found.", 404)
         serializer.save()
 
+    def perform_update(self, serializer):
+        # Partner 4/6: a rejected coworker document can be edited; it goes back to pending with the remark kept
+        serializer.save(status="pending", reason=resubmitted_remark(serializer.instance))
+
+
+def resubmitted_remark(doc):
+    """Partner 6: after an edit the status becomes pending again and the remark shows what changed."""
+    if doc.status == "rejected" and doc.reason:
+        return f"Re-uploaded after rejection (earlier remark: {doc.reason})"[:255]
+    return "Re-uploaded, waiting for verification" if doc.status == "rejected" else ""
+
 
 # ---------------- Public ----------------
 class PublicPartnerView(generics.RetrieveAPIView):
@@ -269,6 +304,9 @@ class AdminPartnerViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, view
     permission_classes = [IsPlatformAdmin]
     serializer_class = AdminPartnerSerializer
     queryset = AreaPartner.objects.select_related("owner").order_by("-created_at")
+
+    def get_serializer_class(self):
+        return AdminPartnerDetailSerializer if self.action == "retrieve" else AdminPartnerSerializer
     filterset_fields = ["verification_status", "account_status", "city"]
     search_fields = ["display_name", "legal_name", "owner__phone", "city"]
 
@@ -363,4 +401,11 @@ class VerificationCaseViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, 
             raise BusinessError("INVALID_STATUS", "status must be verified or rejected")
         doc.status, doc.reason = result, request.data.get("reason", "")
         doc.save(update_fields=["status", "reason"])
+        if result == "rejected":
+            # Partner 5: tell the partner straight away (the app shows new notifications as a popup)
+            owner = case.partner.owner if case.subject_type == "partner" else case.coworker.partner.owner
+            whose = "your" if case.subject_type == "partner" else f"{case.coworker.name}'s"
+            notify(owner, "document_rejected", "Document rejected",
+                   f"{doc.get_doc_type_display()} ({whose}) was rejected: {doc.reason or 'see remark'}. "
+                   "Edit and upload it again.")
         return Response(self.get_serializer(case).data)
