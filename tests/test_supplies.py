@@ -13,6 +13,8 @@ from apps.payments.models import CommissionLedger
 
 from .helpers import login, make_live_partner
 
+NOTE = "Kitchen tap is leaking, please check and fix it."
+
 
 @override_settings(OTP_DEBUG=True, PAYMENT_GATEWAY="mock")
 class SuppliesTests(TestCase):
@@ -33,9 +35,12 @@ class SuppliesTests(TestCase):
         t = timezone.localtime() + timedelta(days=1)
         return t.replace(hour=11, minute=0, second=0, microsecond=0).isoformat()
 
-    def preview(self, service, **extra):
+    def preview(self, service, partner=None, **extra):
+        partner = partner or self.cleaner
+        item = partner.rate_card.filter(service_item__service=service).first().service_item_id
         return self.cust.post("/api/v1/bookings/price-preview/", {
-            "service_id": service.id, "items": [{"service_item": service.items.first().id}], **extra}, format="json").data
+            "service_id": service.id, "partner_id": partner.id, "items": [{"service_item": item}], **extra},
+            format="json").data
 
     def test_included_kit_is_always_brought_and_listed(self):
         p = self.preview(self.deep)
@@ -51,16 +56,17 @@ class SuppliesTests(TestCase):
         self.assertEqual(Decimal(with_kit["total"]) - Decimal(without["total"]), Decimal("49.00"))
 
     def test_kit_shown_to_partner_checked_at_start_and_not_commissioned(self):
+        item = self.cleaner.rate_card.filter(service_item__service=self.maid).first().service_item_id
         b = self.cust.post("/api/v1/bookings/", {
-            "service_id": self.maid.id, "address_id": self.addr, "items": [{"service_item": self.maid.items.first().id}],
-            "scheduled_start": self.slot(), "bring_supplies": True}, format="json").data
+            "notes": NOTE, "service_id": self.maid.id, "partner_id": self.cleaner.id, "address_id": self.addr,
+            "items": [{"service_item": item}], "scheduled_start": self.slot(), "bring_supplies": True}, format="json").data
         self.assertTrue(b["bring_supplies"])
         self.assertEqual(Decimal(b["supplies_charge"]), Decimal("49.00"))
         partner = login("9222200001")
-        req = partner.get("/api/v1/partner/job-requests/").data[0]
-        self.assertTrue(req["bring_supplies"])
-        self.assertIn("Floor cleaner", req["supplies_list"])
-        partner.post(f"/api/v1/partner/job-requests/{req['id']}/accept/")
+        seen = partner.get(f"/api/v1/bookings/{b['id']}/").data
+        self.assertTrue(seen["bring_supplies"])
+        self.assertIn("Floor cleaner", seen["supplies_list"])
+        partner.post(f"/api/v1/bookings/{b['id']}/accept/")
         cw_id = self.cleaner.coworkers.first().id
         partner.post(f"/api/v1/bookings/{b['id']}/assign/", {"coworker_ids": [cw_id]}, format="json")
         cw = login(self.cleaner.coworkers.first().phone)
@@ -72,7 +78,7 @@ class SuppliesTests(TestCase):
         r = cw.post(f"/api/v1/bookings/{bk.id}/start/", {"otp": bk.start_otp, "kit_confirmed": True}, format="json")
         self.assertEqual(r.data["status"], "in_progress")
         self.assertTrue(r.data["supplies_confirmed"])
-        cw.post(f"/api/v1/bookings/{bk.id}/complete/", {"otp": bk.end_otp}, format="json")
+        cw.post(f"/api/v1/bookings/{bk.id}/complete/", {"otp": bk.end_otp, "payment_collected": True}, format="json")
         led = CommissionLedger.objects.get(booking=bk)
         expected_value = bk.subtotal + bk.visit_charge
         self.assertEqual(led.service_value, expected_value)  # kit charge excluded from commission
@@ -80,6 +86,7 @@ class SuppliesTests(TestCase):
 
     def test_service_without_kit_ignores_request(self):
         plumber = Service.objects.get(name="Plumber")
-        p = self.preview(plumber, bring_supplies=True)
+        from apps.partners.models import AreaPartner
+        p = self.preview(plumber, partner=AreaPartner.objects.get(display_name="QuickFix Home Services"), bring_supplies=True)
         self.assertFalse(p["bring_supplies"])
         self.assertEqual(Decimal(p["supplies_charge"]), Decimal("0.00"))
