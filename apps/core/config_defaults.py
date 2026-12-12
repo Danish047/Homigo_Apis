@@ -32,6 +32,9 @@ DEFAULTS = {
     "broadcast_max_rounds": 3,
     "tip_max_amount": 1000,
     "tip_window_days": 7,
+    # Customer 4: support line shown in the app (Call support / SOS). A real IVR number can replace it later.
+    "support_phone": "",
+    "emergency_phone": "112",
 }
 
 
