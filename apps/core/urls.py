@@ -10,4 +10,5 @@ urlpatterns = [
     path("health/", views.HealthView.as_view()),
     path("private-files/<str:token>/", views.PrivateFileView.as_view(), name="private-file"),
     path("public/stats/", views.PublicStatsView.as_view()),
+    path("public/support/", views.SupportContactView.as_view()),
 ] + router.urls
