@@ -108,6 +108,9 @@ class PartnerService(models.Model):
     partner = models.ForeignKey(AreaPartner, on_delete=models.CASCADE)
     service = models.ForeignKey(Service, on_delete=models.CASCADE)
     is_active = models.BooleanField(default=True)
+    # Visit / inspection charge set by the partner. It is the minimum bill: adjusted in the final bill when work is done,
+    # charged alone when the customer gets no work done.
+    visit_charge = models.DecimalField(max_digits=10, decimal_places=2, default=0)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
