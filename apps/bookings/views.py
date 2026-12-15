@@ -124,6 +124,10 @@ class BookingViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.Cr
             qs = qs.filter(status__in=OPEN_STATUSES)
         elif bucket == "past":
             qs = qs.exclude(status__in=OPEN_STATUSES)
+        elif bucket == "completed":
+            qs = qs.filter(status=S.COMPLETED)
+        elif bucket == "cancelled":
+            qs = qs.filter(status__in=[S.CANCELLED, S.NO_SHOW])
         elif bucket == "today":
             qs = qs.filter(scheduled_start__date=timezone.localdate())
         return qs
@@ -324,6 +328,38 @@ class BookingViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.Cr
         from apps.payments.services import create_tip
         t = create_tip(self.get_object(), request.user, request.data.get("amount", 0))
         return Response({"tip_id": t.id, "amount": t.amount, "coworker": t.coworker.name if t.coworker else None}, status=201)
+
+    @action(detail=True, methods=["post"])
+    def reschedule(self, request, pk=None):
+        """Customer moves the booking to a new slot (free up to 2 times, > 2 h before the slot)."""
+        self._require("customer")
+        from rest_framework import serializers as drf
+        start = drf.DateTimeField().to_internal_value(request.data.get("scheduled_start", ""))
+        svc.reschedule(self.get_object(), request.user, start)
+        return self._ok(self.get_object())
+
+    @action(detail=True, methods=["post"])
+    def rework(self, request, pk=None):
+        """Customer asks for a free rework within the warranty period -> linked zero-value booking."""
+        self._require("customer")
+        from rest_framework import serializers as drf
+        start = drf.DateTimeField().to_internal_value(request.data.get("scheduled_start", ""))
+        rework = svc.create_rework(self.get_object(), request.user, request.data.get("issue", ""), start)
+        return Response(BookingSerializer(rework, context={"request": request}).data, status=201)
+
+    @action(detail=True, methods=["get"])
+    def invoice(self, request, pk=None):
+        """PDF invoice for a completed booking (customer, partner, admin)."""
+        from django.http import HttpResponse
+
+        from .invoice import render_invoice_pdf
+        b = self.get_object()
+        if b.status != S.COMPLETED:
+            raise BusinessError("INVOICE_NOT_READY", "The invoice is available once the job is completed.")
+        pdf = render_invoice_pdf(b)
+        resp = HttpResponse(pdf, content_type="application/pdf")
+        resp["Content-Disposition"] = f'attachment; filename="Homigo-invoice-{b.booking_no}.pdf"'
+        return resp
 
     @action(detail=True, methods=["get"], url_path="cancel-preview")
     def cancel_preview(self, request, pk=None):

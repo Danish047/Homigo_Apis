@@ -11,3 +11,4 @@ psycopg[binary]==3.2.3
 gunicorn==23.0.0
 whitenoise==6.8.2
 django-storages[s3]==1.14.6
+reportlab==4.2.5

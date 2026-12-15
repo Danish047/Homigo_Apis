@@ -1,11 +1,13 @@
-from rest_framework import viewsets
+from rest_framework import generics, mixins, permissions, serializers, viewsets
 from rest_framework.decorators import action
+from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.response import Response
 
 from apps.core.exceptions import BusinessError
+from apps.core.permissions import IsPlatformAdmin
 from apps.notifications.services import notify
 
-from .models import Ticket, TicketMessage
+from .models import ContactMessage, Ticket, TicketMessage
 from .serializers import TicketSerializer
 
 
@@ -59,3 +61,35 @@ class TicketViewSet(viewsets.ModelViewSet):
         t.save()
         notify(t.user, "ticket_status", f"Ticket {status.replace('_', ' ')}", t.subject, ticket_id=t.id)
         return Response(TicketSerializer(t).data)
+
+
+class ContactMessageSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = ContactMessage
+        fields = "__all__"
+        read_only_fields = ["user", "created_at", "updated_at"]
+
+    def validate_phone(self, value):
+        from apps.accounts.serializers import validate_phone
+        return validate_phone(value)
+
+
+class PublicContactView(generics.CreateAPIView):
+    """POST /public/contact/ -> message from the Contact page (no login needed)."""
+
+    permission_classes = [permissions.AllowAny]
+    serializer_class = ContactMessageSerializer
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "contact"
+
+    def perform_create(self, serializer):
+        u = self.request.user
+        serializer.save(user=u if u.is_authenticated else None, status="new", note="")
+
+
+class AdminContactMessageViewSet(mixins.ListModelMixin, mixins.UpdateModelMixin, viewsets.GenericViewSet):
+    permission_classes = [IsPlatformAdmin]
+    serializer_class = ContactMessageSerializer
+    queryset = ContactMessage.objects.all()
+    filterset_fields = ["status", "topic"]
+    search_fields = ["name", "phone", "email", "message"]

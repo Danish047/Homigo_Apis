@@ -52,15 +52,31 @@ class AuditLogViewSet(mixins.ListModelMixin, viewsets.GenericViewSet):
 
 
 class SupportContactView(APIView):
-    """GET /public/support/ -> phone numbers for the in-app Call support and SOS buttons."""
+    """GET /public/support/ -> support contacts + company details (Contact / About / policy pages, Call support, SOS)."""
 
     permission_classes = [permissions.AllowAny]
     authentication_classes = []
 
     def get(self, request):
         from .config_defaults import get_setting
-        return Response({"support_phone": get_setting("support_phone") or "",
-                         "emergency_phone": get_setting("emergency_phone") or "112"})
+        keys = ["support_phone", "support_email", "support_whatsapp", "company_legal_name", "company_address", "company_gstin"]
+        data = {k: get_setting(k) or "" for k in keys}
+        data["emergency_phone"] = get_setting("emergency_phone") or "112"
+        return Response(data)
+
+
+class PublicPolicyView(APIView):
+    """GET /public/policy/ -> the admin-set numbers the Cancellation & Refund page quotes, so the page never goes stale."""
+
+    permission_classes = [permissions.AllowAny]
+    authentication_classes = []
+    KEYS = ["free_cancel_hours", "late_cancel_fee", "late_cancel_percent_on_the_way", "late_cancel_percent_arrived",
+            "late_cancel_fee_cap", "coworker_late_grace_minutes", "backfill_refund_percent", "reschedule_free_count",
+            "reschedule_min_hours", "convenience_fee", "tip_window_days", "review_window_days"]
+
+    def get(self, request):
+        from .config_defaults import get_setting
+        return Response({k: get_setting(k) for k in self.KEYS})
 
 
 class PublicStatsView(APIView):

@@ -32,3 +32,25 @@ class TicketMessage(models.Model):
 
     class Meta:
         ordering = ["created_at"]
+
+
+class ContactMessage(TimeStampedModel):
+    """Message from the public Contact page (works without login)."""
+
+    TOPICS = [("booking", "A booking"), ("partner", "Becoming a partner"), ("feedback", "Feedback"), ("other", "Other")]
+    STATUSES = [("new", "New"), ("replied", "Replied"), ("closed", "Closed")]
+
+    name = models.CharField(max_length=100)
+    phone = models.CharField(max_length=15)
+    email = models.EmailField(blank=True)
+    topic = models.CharField(max_length=20, choices=TOPICS, default="other")
+    message = models.TextField(max_length=2000)
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    status = models.CharField(max_length=10, choices=STATUSES, default="new")
+    note = models.TextField(blank=True, help_text="Internal note")
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"{self.name} ({self.phone}) - {self.topic}"

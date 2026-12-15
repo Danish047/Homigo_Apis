@@ -128,7 +128,7 @@ class MyPaymentsView(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.
     serializer_class = PaymentSerializer
 
     def get_queryset(self):
-        return Payment.objects.filter(user=self.request.user).select_related("booking")
+        return Payment.objects.filter(user=self.request.user).select_related("booking").prefetch_related("refunds")
 
     @action(detail=True, methods=["post"])
     def qr(self, request, pk=None):

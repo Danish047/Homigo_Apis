@@ -21,6 +21,8 @@ DEFAULTS = {
     "coworker_late_grace_minutes": 30,  # professional this late -> customer cancels free
     "cancel_compensation_percent": 80,  # share of a collected fee credited to the partner for the professional
     "backfill_refund_percent": 50,  # fee refunded to the customer when the freed slot gets a new job
+    "reschedule_free_count": 2,  # customer can move a booking this many times
+    "reschedule_min_hours": 2,  # ...and only when the slot is more than this many hours away
     "subscription_grace_days": 7,
     "cash_limit": 5000,
     "dispute_window_hours": 48,
@@ -34,6 +36,12 @@ DEFAULTS = {
     "tip_window_days": 7,
     # Customer 4: support line shown in the app (Call support / SOS). A real IVR number can replace it later.
     "support_phone": "",
+    "support_email": "",
+    "support_whatsapp": "",
+    # Company details shown on the website (About / Contact / policies) and on invoices
+    "company_legal_name": "",
+    "company_address": "",
+    "company_gstin": "",
     "emergency_phone": "112",
 }
 

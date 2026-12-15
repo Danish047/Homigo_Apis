@@ -29,6 +29,8 @@ class OTPVerifySerializer(serializers.Serializer):
     user_type = serializers.ChoiceField(choices=["customer", "partner"], required=False, default="customer")
     first_name = serializers.CharField(required=False, allow_blank=True)
     last_name = serializers.CharField(required=False, allow_blank=True)
+    referral_code = serializers.CharField(required=False, allow_blank=True, max_length=12)
+    whatsapp_opt_in = serializers.BooleanField(required=False, default=False)
 
     def validate_phone(self, value):
         return validate_phone(value)
@@ -47,8 +49,15 @@ class UserSerializer(serializers.ModelSerializer):
         fields = [
             "id", "phone", "first_name", "last_name", "full_name", "email", "gender", "date_of_birth",
             "avatar", "language", "user_type", "admin_role", "referral_code", "date_joined",
+            "whatsapp_opt_in", "terms_accepted_at", "referrals_count",
         ]
-        read_only_fields = ["id", "phone", "user_type", "admin_role", "referral_code", "date_joined", "avatar"]
+        read_only_fields = ["id", "phone", "user_type", "admin_role", "referral_code", "date_joined", "avatar",
+                            "terms_accepted_at", "referrals_count"]
+
+    referrals_count = serializers.SerializerMethodField()
+
+    def get_referrals_count(self, obj):
+        return obj.referrals.count()
 
 
 class AvatarSerializer(serializers.ModelSerializer):

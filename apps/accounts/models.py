@@ -5,6 +5,17 @@ from django.utils import timezone
 from apps.core.models import TimeStampedModel
 
 
+def new_referral_code():
+    """6-digit invite code that no other user has."""
+    from apps.core.utils import random_otp
+
+    for _ in range(20):
+        code = random_otp(6)
+        if not User.objects.filter(referral_code=code).exists():
+            return code
+    return random_otp(8)
+
+
 class UserManager(BaseUserManager):
     use_in_migrations = True
 
@@ -55,10 +66,24 @@ class User(AbstractUser):
     language = models.CharField(max_length=10, default="en")
     referral_code = models.CharField(max_length=12, blank=True)
     is_phone_verified = models.BooleanField(default=False)
+    # DPDP consent record + communication preference
+    terms_accepted_at = models.DateTimeField(null=True, blank=True)
+    whatsapp_opt_in = models.BooleanField(default=False, help_text="Booking updates on WhatsApp")
+    # Referral (BRD: invite code; credits after the first completed booking are a later step)
+    referred_by = models.ForeignKey("self", null=True, blank=True, on_delete=models.SET_NULL, related_name="referrals")
+    deleted_at = models.DateTimeField(null=True, blank=True)
 
     USERNAME_FIELD = "phone"
     REQUIRED_FIELDS = ["username"]
     objects = UserManager()
+
+    def save(self, *args, **kwargs):
+        # Every active account gets an invite code, however it was created (OTP signup, admin, seed data)
+        if not self.referral_code and not self.deleted_at:
+            self.referral_code = new_referral_code()
+            if kwargs.get("update_fields") is not None:
+                kwargs["update_fields"] = list(kwargs["update_fields"]) + ["referral_code"]
+        super().save(*args, **kwargs)
 
     @property
     def full_name(self):

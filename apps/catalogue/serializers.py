@@ -1,6 +1,8 @@
 from rest_framework import serializers
 
-from .models import BOOKING_TYPES, Service, ServiceCategory, ServiceItem
+from apps.accounts.serializers import validate_phone
+
+from .models import BOOKING_TYPES, Service, ServiceCategory, ServiceItem, ServiceLead
 
 BT_CODES = {c for c, _ in BOOKING_TYPES}
 
@@ -61,3 +63,24 @@ class ServiceCategorySerializer(serializers.ModelSerializer):
 
     def get_service_count(self, obj):
         return obj.services.filter(is_active=True).count()
+
+
+class ServiceLeadCreateSerializer(serializers.Serializer):
+    phone = serializers.CharField()
+    name = serializers.CharField(max_length=100, required=False, allow_blank=True, default="")
+    latitude = serializers.DecimalField(max_digits=9, decimal_places=6)
+    longitude = serializers.DecimalField(max_digits=9, decimal_places=6)
+    area = serializers.CharField(max_length=150, required=False, allow_blank=True, default="")
+    pincode = serializers.CharField(max_length=10, required=False, allow_blank=True, default="")
+
+    def validate_phone(self, value):
+        return validate_phone(value)
+
+
+class ServiceLeadSerializer(serializers.ModelSerializer):
+    service_name = serializers.CharField(source="service.name", read_only=True)
+
+    class Meta:
+        model = ServiceLead
+        fields = "__all__"
+        read_only_fields = ["service", "user", "phone", "name", "latitude", "longitude", "area", "pincode", "created_at"]

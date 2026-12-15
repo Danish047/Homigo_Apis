@@ -1,6 +1,7 @@
 from django.conf import settings
 from django.contrib.auth import authenticate
 from django.db import transaction
+from django.utils import timezone
 from knox.models import AuthToken
 from rest_framework import generics, mixins, permissions, status, viewsets
 from rest_framework.parsers import FormParser, MultiPartParser
@@ -10,7 +11,6 @@ from rest_framework.views import APIView
 
 from apps.core.exceptions import BusinessError
 from apps.core.permissions import IsPlatformAdmin
-from apps.core.utils import random_otp
 
 from .models import Address, User
 from .serializers import (
@@ -58,16 +58,26 @@ class OTPVerifyView(APIView):
         user = User.objects.filter(phone=d["phone"]).first()
         created = False
         if user is None:
+            code = (d.get("referral_code") or "").strip()
+            referrer = User.objects.filter(referral_code=code, is_active=True).first() if code else None
+            if code and referrer is None:
+                raise BusinessError("INVALID_REFERRAL", "This referral code is not valid. Check it or leave it empty.")
             user = User.objects.create_user(
                 phone=d["phone"], user_type=d["user_type"],
                 first_name=d.get("first_name", ""), last_name=d.get("last_name", ""),
-                referral_code=random_otp(6),
+                referred_by=referrer,
+                whatsapp_opt_in=d.get("whatsapp_opt_in", False),
             )
             created = True
         if not user.is_active:
             raise BusinessError("ACCOUNT_DISABLED", "Your account is disabled.", 403)
         user.is_phone_verified = True
-        user.save(update_fields=["is_phone_verified"])
+        fields = ["is_phone_verified"]
+        # The login screen says "By continuing, you agree to the Terms and Privacy Policy" -> record when (DPDP)
+        if user.terms_accepted_at is None:
+            user.terms_accepted_at = timezone.now()
+            fields.append("terms_accepted_at")
+        user.save(update_fields=fields)
         return token_response(user, created)
 
 
@@ -98,6 +108,39 @@ class MeView(generics.RetrieveUpdateAPIView):
 
     def get_object(self):
         return self.request.user
+
+
+class DeleteAccountView(APIView):
+    """POST /me/delete/ {"confirm": "DELETE"} -> customer erases their account (DPDP right to erasure).
+    Personal details are removed; past bookings and invoices stay (tax records) without the name or phone."""
+
+    @transaction.atomic
+    def post(self, request):
+        from apps.bookings.models import OPEN_STATUSES, CustomerDue
+
+        u = request.user
+        if u.user_type != "customer":
+            raise BusinessError("CUSTOMER_ONLY", "Partner and staff accounts are closed through Homigo support.", 403)
+        if request.data.get("confirm") != "DELETE":
+            raise BusinessError("CONFIRM_REQUIRED", 'Type DELETE to confirm.')
+        if u.bookings.filter(status__in=OPEN_STATUSES).exists():
+            raise BusinessError("OPEN_BOOKINGS", "Finish or cancel your open bookings first.")
+        if CustomerDue.objects.filter(customer=u, status__in=["open", "added"]).exists():
+            raise BusinessError("OPEN_DUES", "Please clear your pending cancellation fee first.")
+        u.addresses.all().delete()
+        if u.avatar:
+            u.avatar.delete(save=False)
+        u.first_name, u.last_name, u.email = "Deleted", "user", ""
+        u.phone = u.username = f"deleted{u.pk}"[:15]
+        u.date_of_birth, u.gender = None, ""
+        u.referral_code, u.whatsapp_opt_in, u.is_active = "", False, False
+        u.deleted_at = timezone.now()
+        u.set_unusable_password()
+        u.save()
+        AuthToken.objects.filter(user=u).delete()
+        from apps.core.utils import audit
+        audit(u, "account_delete", u)
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 class AvatarView(generics.UpdateAPIView):

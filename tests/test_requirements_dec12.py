@@ -109,7 +109,8 @@ class RequirementTests(TestCase):
     def test_support_numbers_are_public(self):
         AppSetting.objects.create(key="support_phone", value="18001234567")
         r = self.client.get("/api/v1/public/support/")
-        self.assertEqual(r.json(), {"support_phone": "18001234567", "emergency_phone": "112"})
+        self.assertEqual(r.json()["support_phone"], "18001234567")
+        self.assertEqual(r.json()["emergency_phone"], "112")
 
     # ---- partner / coworker -------------------------------------------
     def test_plan_limits_how_many_services_a_partner_offers(self):

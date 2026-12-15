@@ -92,6 +92,11 @@ class Booking(TimeStampedModel):
     bring_supplies = models.BooleanField(default=False)
     supplies_charge = models.DecimalField(max_digits=10, decimal_places=2, default=0)
     supplies_confirmed = models.BooleanField(default=False, help_text="Professional confirmed the kit at job start")
+    # Customer reschedules (BRD 9.7: free up to `reschedule_free_count` times, more than `reschedule_min_hours` before the slot)
+    reschedule_count = models.PositiveSmallIntegerField(default=0)
+    # BRD 14.3: a free rework (warranty) booking points to the original job
+    parent_booking = models.ForeignKey("self", null=True, blank=True, on_delete=models.SET_NULL, related_name="reworks")
+    rework_reason = models.TextField(blank=True)
 
     class Meta:
         ordering = ["-created_at"]

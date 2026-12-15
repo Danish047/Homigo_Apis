@@ -73,7 +73,10 @@ class Service(TimeStampedModel):
     supplies_charge = models.DecimalField(max_digits=10, decimal_places=2, default=0,
                                           help_text="Kit charge added to the bill (0 = free). No commission on it.")
     questions = models.JSONField(default=list, blank=True, help_text='[{"key":"ac_type","label":"AC type","options":["Split","Window"]}]')
-    faqs = models.JSONField(default=list, blank=True)
+    faqs = models.JSONField(default=list, blank=True, help_text='[{"q":"Question?","a":"Answer."}]')
+    # What the customer gets / does not get, shown on the service page
+    inclusions = models.JSONField(default=list, blank=True, help_text='e.g. ["Inspection of the problem", "Cleanup after work"]')
+    exclusions = models.JSONField(default=list, blank=True, help_text='e.g. ["Spare parts (charged extra with your approval)"]')
     required_partner_documents = models.JSONField(default=list, blank=True)
     required_coworker_documents = models.JSONField(default=list, blank=True)
     is_active = models.BooleanField(default=True)
@@ -109,3 +112,29 @@ class ServiceItem(TimeStampedModel):
 
     def __str__(self):
         return f"{self.service.name} - {self.name}"
+
+
+class ServiceLead(TimeStampedModel):
+    """'Notify me' request from a customer whose address has no live partner yet (BRD: unserved leads / heat-map)."""
+
+    class Status(models.TextChoices):
+        OPEN = "open", "Waiting"
+        NOTIFIED = "notified", "Customer notified"
+        CLOSED = "closed", "Closed"
+
+    service = models.ForeignKey(Service, on_delete=models.CASCADE, related_name="leads")
+    user = models.ForeignKey("accounts.User", null=True, blank=True, on_delete=models.SET_NULL, related_name="service_leads")
+    phone = models.CharField(max_length=15)
+    name = models.CharField(max_length=100, blank=True)
+    latitude = models.DecimalField(max_digits=9, decimal_places=6)
+    longitude = models.DecimalField(max_digits=9, decimal_places=6)
+    area = models.CharField(max_length=150, blank=True, help_text="City / area name as shown to the customer")
+    pincode = models.CharField(max_length=10, blank=True)
+    status = models.CharField(max_length=10, choices=Status.choices, default=Status.OPEN)
+
+    class Meta:
+        ordering = ["-created_at"]
+        constraints = [models.UniqueConstraint(fields=["service", "phone", "pincode", "status"], name="uniq_open_lead")]
+
+    def __str__(self):
+        return f"{self.service} @ {self.area or self.pincode} ({self.phone})"

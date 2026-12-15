@@ -643,3 +643,144 @@ def cancel(booking, actor, by, reason, waive_fee=False, fee=None):
     if freed_slot:
         backfill_freed_slot(booking)
     return booking
+
+
+# ---------------- Reschedule (BRD 9.7) ----------------
+RESCHEDULABLE = (S.PENDING_ACCEPTANCE, S.CONFIRMED, S.ASSIGNED)
+
+
+def reschedule_info(booking):
+    """What the customer may do: allowed + reason, so the app can explain before they try."""
+    limit = int(get_setting("reschedule_free_count"))
+    min_hours = float(get_setting("reschedule_min_hours"))
+    left = max(limit - booking.reschedule_count, 0)
+    if booking.status not in RESCHEDULABLE or not booking.partner_id:
+        return {"allowed": False, "left": left, "reason": "This booking can no longer be rescheduled."}
+    if left <= 0:
+        return {"allowed": False, "left": 0,
+                "reason": f"You have already rescheduled this booking {limit} times. Cancel and book again instead."}
+    if booking.scheduled_start - timezone.now() <= timedelta(hours=min_hours):
+        return {"allowed": False, "left": left,
+                "reason": f"Rescheduling closes {min_hours:g} hours before the slot. "
+                          "You can still cancel as per the cancellation policy."}
+    return {"allowed": True, "left": left, "reason": ""}
+
+
+def free_capacity_excluding(booking, start, end):
+    """slot_capacity() for this booking's partner, not counting the booking itself."""
+    capacity = Coworker.objects.filter(partner=booking.partner, verification_status="approved", status="active",
+                                       skills=booking.service).count()
+    booked = (Booking.objects.filter(partner=booking.partner, status__in=OPEN_STATUSES,
+                                     scheduled_start__lt=end, scheduled_end__gt=start)
+              .exclude(pk=booking.pk).count())
+    return max(capacity - booked, 0)
+
+
+@transaction.atomic
+def reschedule(booking, actor, new_start):
+    info = reschedule_info(booking)
+    if not info["allowed"]:
+        raise BusinessError("RESCHEDULE_NOT_ALLOWED", info["reason"])
+    if new_start < timezone.now() + timedelta(hours=1):
+        raise BusinessError("SLOT_IN_PAST", "Pick a time at least 1 hour from now.")
+    if new_start == booking.scheduled_start:
+        raise BusinessError("SAME_SLOT", "This is already the booked time.")
+    AreaPartner.objects.select_for_update().get(pk=booking.partner_id)
+    duration = booking.scheduled_end - booking.scheduled_start
+    new_end = new_start + duration
+    if free_capacity_excluding(booking, new_start, new_end) <= 0:
+        raise BusinessError("SLOT_UNAVAILABLE", "No professional is free at that time. Please pick another slot.", 409)
+    old = timezone.localtime(booking.scheduled_start)
+    booking.scheduled_start, booking.scheduled_end = new_start, new_end
+    booking.reschedule_count += 1
+    note = f"Rescheduled by customer from {old:%d %b %I:%M %p}"
+    # An assigned professional who is busy at the new time is released; the partner assigns again.
+    released = []
+    for a in booking.assignments.filter(is_active=True).select_related("coworker"):
+        busy = BookingAssignment.objects.filter(
+            coworker=a.coworker, is_active=True, booking__status__in=OPEN_STATUSES,
+            booking__scheduled_start__lt=new_end, booking__scheduled_end__gt=new_start,
+        ).exclude(booking=booking).exists()
+        if busy:
+            a.is_active = False
+            a.save(update_fields=["is_active"])
+            released.append(a.coworker)
+    from_status = booking.status
+    if released and not booking.assignments.filter(is_active=True).exists():
+        booking.status = S.CONFIRMED
+    if booking.status == S.PENDING_ACCEPTANCE:
+        booking.sla_due_at = timezone.now() + timedelta(minutes=sla_minutes(booking))
+    booking.save()
+    BookingStatusHistory.objects.create(booking=booking, from_status=from_status, to_status=booking.status,
+                                        actor=actor, note=note[:255])
+    when = timezone.localtime(new_start)
+    msg = f"Booking {booking.booking_no} moved to {when:%d %b, %I:%M %p}."
+    notify(booking.partner.owner, "booking_rescheduled", "Booking rescheduled",
+           msg + (" Please assign a professional again." if released else ""), booking_id=booking.id)
+    for a in booking.assignments.filter(is_active=True).select_related("coworker__user"):
+        notify(a.coworker.user, "booking_rescheduled", "Job rescheduled", msg, booking_id=booking.id)
+    for c in released:
+        notify(c.user, "job_unassigned", "Job moved", f"{msg} It is no longer assigned to you.", booking_id=booking.id)
+    audit(actor, "booking_reschedule", booking, **{"from": old.isoformat(), "to": when.isoformat()})
+    return booking
+
+
+# ---------------- Warranty / rework (BRD 14.3) ----------------
+def warranty_until(booking):
+    if booking.status != S.COMPLETED or not booking.completed_at:
+        return None
+    return booking.completed_at + timedelta(days=booking.service.warranty_days)
+
+
+def rework_info(booking):
+    until = warranty_until(booking)
+    open_rework = booking.reworks.filter(status__in=OPEN_STATUSES).first()
+    if booking.parent_booking_id:
+        return {"allowed": False, "until": None, "open_rework": None, "reason": "This is already a rework booking."}
+    if until is None or booking.service.warranty_days == 0:
+        return {"allowed": False, "until": until, "open_rework": None, "reason": "No warranty on this booking."}
+    if open_rework:
+        return {"allowed": False, "until": until, "open_rework": open_rework.id,
+                "reason": f"Rework {open_rework.booking_no} is already open for this job."}
+    if timezone.now() > until:
+        return {"allowed": False, "until": until, "open_rework": None,
+                "reason": f"The warranty ended on {timezone.localtime(until):%d %b %Y}."}
+    return {"allowed": True, "until": until, "open_rework": None, "reason": ""}
+
+
+@transaction.atomic
+def create_rework(booking, actor, issue, start):
+    """A linked zero-value booking for the same partner; the partner accepts and assigns as usual
+    (the previous professional is suggested)."""
+    info = rework_info(booking)
+    if not info["allowed"]:
+        raise BusinessError("REWORK_NOT_ALLOWED", info["reason"])
+    issue = (issue or "").strip()
+    if len(issue) < 5:
+        raise BusinessError("ISSUE_REQUIRED", "Tell us what is wrong (at least a few words).")
+    if start < timezone.now() + timedelta(hours=1):
+        raise BusinessError("SLOT_IN_PAST", "Pick a time at least 1 hour from now.")
+    AreaPartner.objects.select_for_update().get(pk=booking.partner_id)
+    end = start + (booking.scheduled_end - booking.scheduled_start)
+    if slot_capacity(booking.partner, booking.service, start, end) <= 0:
+        raise BusinessError("SLOT_UNAVAILABLE", "No professional is free at that time. Please pick another slot.", 409)
+    rework = Booking.objects.create(
+        customer=booking.customer, partner=booking.partner, service=booking.service, booking_type="rework",
+        dispatch_mode=Booking.DispatchMode.DIRECT, address=booking.address, latitude=booking.latitude,
+        longitude=booking.longitude, distance_km=booking.distance_km, scheduled_start=start, scheduled_end=end,
+        notes=f"Free rework for {booking.booking_no}: {issue}"[:1000], status=S.PENDING_ACCEPTANCE,
+        payment_mode=Booking.PaymentMode.CASH, parent_booking=booking, rework_reason=issue,
+        start_otp=random_otp(4), end_otp=random_otp(4),
+    )
+    for i in booking.items.exclude(addon_status=BookingItem.AddonStatus.REJECTED):
+        BookingItem.objects.create(booking=rework, service_item=i.service_item, name=f"Rework: {i.name}",
+                                   quantity=i.quantity, unit_price=0, total=0)
+    BookingStatusHistory.objects.create(booking=rework, to_status=rework.status, actor=actor,
+                                        note=f"Warranty rework of {booking.booking_no}")
+    previous = ", ".join(c.name for c in booking.active_coworkers)
+    send_to_partner(rework)
+    notify(booking.partner.owner, "rework_requested", f"Free rework requested · {booking.booking_no}",
+           f"Customer reports: {issue[:120]}" + (f" Previous professional: {previous}." if previous else ""),
+           booking_id=rework.id)
+    audit(actor, "rework_create", rework, parent=booking.booking_no, issue=issue[:200])
+    return rework

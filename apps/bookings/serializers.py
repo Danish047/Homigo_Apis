@@ -64,6 +64,7 @@ class BookingSerializer(serializers.ModelSerializer):
     coworkers = serializers.SerializerMethodField()
     history = HistorySerializer(many=True, read_only=True)
     has_review = serializers.SerializerMethodField()
+    with_actions = True  # detail view adds reschedule / rework / invoice info
 
     class Meta:
         model = Booking
@@ -114,6 +115,14 @@ class BookingSerializer(serializers.ModelSerializer):
             data["status_label"] = "No professional available"
         if role == "admin":
             data["platform_earning"] = platform_earning(obj)
+        data["parent_booking_no"] = obj.parent_booking.booking_no if obj.parent_booking_id else None
+        if self.with_actions:
+            from .services import reschedule_info, rework_info
+            data["reworks"] = [{"id": r.id, "booking_no": r.booking_no, "status": r.status} for r in obj.reworks.all()]
+            data["invoice_available"] = obj.status == "completed"
+            if role == "customer":
+                data["reschedule"] = reschedule_info(obj)
+                data["rework"] = rework_info(obj)
         return data
 
 
@@ -146,6 +155,8 @@ def platform_earning(b):
 
 
 class BookingListSerializer(BookingSerializer):
+    with_actions = False
+
     class Meta(BookingSerializer.Meta):
         exclude = ["rejected_partner_ids", "answers"]
 

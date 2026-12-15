@@ -5,10 +5,17 @@ from .models import CommissionLedger, PartnerWallet, Payment, Refund, Settlement
 
 class PaymentSerializer(serializers.ModelSerializer):
     booking_no = serializers.CharField(source="booking.booking_no", read_only=True, default=None)
+    purpose_label = serializers.CharField(source="get_purpose_display", read_only=True)
+    refunds = serializers.SerializerMethodField()
 
     class Meta:
         model = Payment
         exclude = ["raw"]
+
+    def get_refunds(self, obj):
+        """Customer 'Payments & refunds' list: what came back, when and why."""
+        return [{"amount": r.amount, "reason": r.reason, "status": r.status, "created_at": r.created_at}
+                for r in obj.refunds.all()]
 
 
 class InitiatePaymentSerializer(serializers.Serializer):
