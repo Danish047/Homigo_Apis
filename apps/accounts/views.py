@@ -13,17 +13,18 @@ from apps.core.exceptions import BusinessError
 from apps.core.permissions import IsPlatformAdmin
 
 from .models import Address, User
+from .google import link_google, load_profile, save_google_photo, sign_profile, verify_credential
 from .serializers import (
-    AddressSerializer, AdminUserSerializer, AvatarSerializer, OTPSendSerializer,
+    AddressSerializer, AdminUserSerializer, AvatarSerializer, GoogleLoginSerializer, OTPSendSerializer,
     OTPVerifySerializer, PasswordLoginSerializer, UserSerializer,
 )
 from .services import check_otp, issue_otp
 
 
-def token_response(user, created=False):
+def token_response(user, created=False, request=None):
     token = AuthToken.objects.create(user)[1]
     return Response(
-        {"token": token, "user": UserSerializer(user).data, "is_new_user": created},
+        {"token": token, "user": UserSerializer(user, context={"request": request}).data, "is_new_user": created},
         status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
     )
 
@@ -54,6 +55,7 @@ class OTPVerifyView(APIView):
         s = OTPVerifySerializer(data=request.data)
         s.is_valid(raise_exception=True)
         d = s.validated_data
+        google = load_profile(d["google_token"]) if d.get("google_token") else None
         check_otp(d["phone"], d["otp"])
         user = User.objects.filter(phone=d["phone"]).first()
         created = False
@@ -62,9 +64,12 @@ class OTPVerifyView(APIView):
             referrer = User.objects.filter(referral_code=code, is_active=True).first() if code else None
             if code and referrer is None:
                 raise BusinessError("INVALID_REFERRAL", "This referral code is not valid. Check it or leave it empty.")
+            first, last = d.get("first_name", ""), d.get("last_name", "")
+            if google and not first:
+                first, last = google.get("first_name", ""), google.get("last_name", "")
             user = User.objects.create_user(
                 phone=d["phone"], user_type=d["user_type"],
-                first_name=d.get("first_name", ""), last_name=d.get("last_name", ""),
+                first_name=first, last_name=last,
                 referred_by=referrer,
                 whatsapp_opt_in=d.get("whatsapp_opt_in", False),
             )
@@ -78,7 +83,48 @@ class OTPVerifyView(APIView):
             user.terms_accepted_at = timezone.now()
             fields.append("terms_accepted_at")
         user.save(update_fields=fields)
-        return token_response(user, created)
+        if google:
+            link_google(user, google)
+        return token_response(user, created, request)
+
+
+class GoogleConfigView(APIView):
+    """GET /auth/google/config/ -> the public client ID (empty = Google sign-in switched off)."""
+
+    permission_classes = [permissions.AllowAny]
+    authentication_classes = []
+
+    def get(self, request):
+        return Response({"client_id": settings.GOOGLE_CLIENT_ID})
+
+
+class GoogleLoginView(APIView):
+    """POST /auth/google/ {credential} -> logs in a user whose Google account is already linked.
+    First time: returns needs_phone + google_token; the app then verifies the mobile by OTP and sends
+    google_token with /auth/otp/verify/, which links Google and copies the profile photo."""
+
+    serializer_class = GoogleLoginSerializer
+    permission_classes = [permissions.AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "otp"
+
+    def post(self, request):
+        s = GoogleLoginSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        profile = verify_credential(s.validated_data["credential"])
+        user = User.objects.filter(google_sub=profile["sub"]).first()
+        if user:
+            if not user.is_active:
+                raise BusinessError("ACCOUNT_DISABLED", "Your account is disabled.", 403)
+            if user.user_type == "admin":
+                raise BusinessError("GOOGLE_NOT_FOR_STAFF", "Staff accounts sign in with their password.", 403)
+            save_google_photo(user, profile.get("picture"))
+            return token_response(user, False, request)
+        return Response({
+            "needs_phone": True,
+            "google_token": sign_profile(profile),
+            "profile": {"name": profile["name"], "email": profile["email"], "picture": profile["picture"]},
+        })
 
 
 class PasswordLoginView(APIView):
@@ -94,7 +140,7 @@ class PasswordLoginView(APIView):
         user = authenticate(request, phone=s.validated_data["phone"], password=s.validated_data["password"])
         if not user:
             raise BusinessError("INVALID_CREDENTIALS", "Invalid phone or password.", 400)
-        return token_response(user)
+        return token_response(user, False, request)
 
 
 class LogoutView(APIView):

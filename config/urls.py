@@ -25,6 +25,7 @@ urlpatterns = [
     path("api/docs/", SpectacularSwaggerView.as_view(url_name="schema"), name="swagger"),
 ]
 
-if settings.DEBUG and not settings.USE_S3:
+if not settings.USE_S3:
+    # Local-disk media (profile photos, service images) must be reachable in production too, or photos never load.
     # Public media only; private/ (KYC) is served through signed links, never directly.
     urlpatterns += [re_path(r"^media/(?!private/)(?P<path>.*)$", serve, {"document_root": settings.MEDIA_ROOT})]

@@ -72,6 +72,8 @@ class User(AbstractUser):
     # Referral (BRD: invite code; credits after the first completed booking are a later step)
     referred_by = models.ForeignKey("self", null=True, blank=True, on_delete=models.SET_NULL, related_name="referrals")
     deleted_at = models.DateTimeField(null=True, blank=True)
+    # Sign in with Google (linked after the mobile number is verified once)
+    google_sub = models.CharField(max_length=64, unique=True, null=True, blank=True)
 
     USERNAME_FIELD = "phone"
     REQUIRED_FIELDS = ["username"]
